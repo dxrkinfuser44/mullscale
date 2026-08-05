@@ -1,0 +1,85 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MullScale",
+  "version": "0.1.0",
+  "identifier": "com.mullscale.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "MullScale - Unified VPN",
+        "width": 1100,
+        "height": 750,
+        "minWidth": 900,
+        "minHeight": 600,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": true,
+        "transparent": false,
+        "visible": false,
+        "theme": "Light"
+      }
+    ],
+    "security": {
+      "csp": null
+    },
+    "withGlobalTauri": true
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "",
+      "tsp": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    },
+    "longDescription": "Unified Tailscale + Mullvad VPN Client for Windows",
+    "shortDescription": "Run Tailscale and Mullvad simultaneously with full feature parity",
+    "publisher": "MullScale",
+    "copyright": "© 2024 MullScale"
+  },
+  "plugins": {
+    "cli": {
+      "description": "MullScale - Unified Tailscale + Mullvad VPN Client",
+      "args": [
+        {
+          "name": "minimize",
+          "short": "m",
+          "description": "Start minimized to tray",
+          "takesValue": false
+        },
+        {
+          "name": "connect",
+          "short": "c",
+          "description": "Auto-connect on startup",
+          "takesValue": false
+        }
+      ]
+    },
+    "singleInstance": {},
+    "updater": {
+      "active": false,
+      "endpoints": [],
+      "dialog": true,
+      "pubkey": ""
+    }
+  },
+  "macOSPrivateApi": true
+}
