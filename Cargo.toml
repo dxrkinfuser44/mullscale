@@ -11,6 +11,7 @@ members = [
     "crates/burrow-service",
     "crates/burrow-cli",
     "crates/burrow-ui",
+    "crates/burrow-ui-lite",
     "crates/burrow-winsys",
     "tools/burrow-assetgen",
 ]

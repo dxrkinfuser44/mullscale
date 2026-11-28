@@ -968,6 +968,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "burrow-ui-lite"
+version = "0.1.0"
+dependencies = [
+ "burrow-core",
+ "burrow-proto",
+ "burrow-ui",
+ "gpui",
+ "serde",
+ "toml 1.2.1+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "burrow-winsys"
 version = "0.1.0"
 dependencies = [
