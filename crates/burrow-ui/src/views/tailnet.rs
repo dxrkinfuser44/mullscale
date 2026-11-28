@@ -268,28 +268,38 @@ pub fn render(
     } else {
         tailnet.self_addresses.join(" · ")
     };
-    let facts_and_controls = div()
+    // One line of facts, then the exit node with the tailnet controls on
+    // the same row (they wrap under it only when the exit control is wide).
+    let facts = div()
         .flex()
         .flex_row()
         .flex_wrap()
-        .items_end()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .gap_x(px(space::XL))
+        .gap_y(px(space::XS))
+        .child(inline_fact(palette, "DEVICE", device))
+        .child(inline_fact(palette, "ADDRESSES", addrs))
+        .child(inline_fact(palette, "MESH DNS", magic.to_string()));
+    let exit_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
         .w_full()
         .gap_x(px(space::XL))
-        .gap_y(px(space::LG))
+        .gap_y(px(space::SM))
         .child(
-            mini_fact(palette, "DEVICE", device)
-                .w(px(150.0))
-                .flex_none(),
-        )
-        .child(
-            mini_fact(palette, "ADDRESSES", addrs)
-                .w(px(250.0))
-                .flex_none(),
-        )
-        .child(
-            mini_fact(palette, "MESH DNS", magic.to_string())
-                .w(px(96.0))
-                .flex_none(),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::MD))
+                .flex_1()
+                .min_w(px(260.0))
+                .child(ui::label_mono(palette, "EXIT NODE").flex_none())
+                .child(div().flex_1().min_w_0().child(exit_control)),
         )
         .child(
             div()
@@ -301,31 +311,14 @@ pub fn render(
                 .child(up_down)
                 .child(accept),
         );
-    let exit_row = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .w_full()
-        .gap(px(space::XL))
-        .child(
-            div()
-                .w(px(150.0))
-                .flex_none()
-                .pt(px(space::XS))
-                .child(ui::label_mono(palette, "EXIT NODE")),
-        )
-        .child(div().flex_1().min_w_0().child(exit_control))
-        .child(div().flex_none().child(ui::pill(palette, &underlay_badge)));
     let header = div()
         .flex()
         .flex_col()
         .w_full()
         .min_w_0()
-        .gap(px(space::XL))
-        .pt(px(space::XL))
-        .border_t_1()
-        .border_color(Hsla::from(palette.border_subtle))
-        .child(facts_and_controls)
+        .flex_none()
+        .gap(px(space::SM))
+        .child(facts)
         .child(exit_row);
 
     // ---- Peer list ---------------------------------------------------------
@@ -364,7 +357,7 @@ pub fn render(
         .gap(px(space::MD))
         .pl(px(space::SM))
         .pr(px(space::MD))
-        .pb(px(space::SM))
+        .pb(px(space::XS))
         .border_b_1()
         .border_color(Hsla::from(palette.border_subtle))
         .child(div().w(px(14.0)).flex_none())
@@ -431,7 +424,7 @@ pub fn render(
                 .id("peer-list")
                 .track_focus(&focus.clone().tab_stop(true))
                 .flex_1()
-                .min_h(px(MIN_LIST_H))
+                .min_h_0()
                 .w_full(),
             cx,
         )
@@ -449,9 +442,10 @@ pub fn render(
         .flex_col()
         .flex_1()
         .w_full()
+        .min_h_0()
         .min_w_0()
-        .gap(px(space::MD))
-        .pt(px(space::LG))
+        .gap(px(space::SM))
+        .pt(px(space::SM))
         .border_t_1()
         .border_color(Hsla::from(palette.border_subtle))
         .when(joined, |d| {
@@ -471,42 +465,71 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_h_0()
                 .w_full()
                 .when(row_count > 0, |d| d.child(col_head))
                 .child(body),
         )
         .when(row_count > 0, |d| {
-            d.child(list::key_hints(
-                palette,
-                &[
-                    ("↑ ↓", "MOVE"),
-                    ("ENTER", "COPY IP"),
-                    ("SPACE", "USE AS EXIT NODE"),
-                    ("CTRL+K", "FILTER"),
-                    ("ESC", "CLEAR"),
-                ],
-            ))
+            d.child(
+                list::key_hints(
+                    palette,
+                    &[
+                        ("↑ ↓", "MOVE"),
+                        ("ENTER", "COPY IP"),
+                        ("SPACE", "USE AS EXIT NODE"),
+                        ("CTRL+K", "FILTER"),
+                        ("ESC", "CLEAR"),
+                    ],
+                )
+                .pt_0(),
+            )
         });
 
+    // Compact header (title row, offline line tight under it) so the peer
+    // list gets most of the window.
+    let title_row = div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(space::XL))
+        .child(
+            super::locations::page_title(
+                palette,
+                tailnet_name(palette, &tailnet.tailnet_name),
+                "TAILNET MESH",
+            )
+            .flex_1(),
+        )
+        .child(
+            div()
+                .flex_none()
+                .pb(px(space::XS))
+                .child(ui::pill(palette, &underlay_badge)),
+        );
     ui::page(palette, "TAILNET")
         .flex_1()
+        .min_h_0()
+        .gap(px(space::MD))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(space::SM))
-                .child(ui::label_mono(palette, "TAILNET MESH"))
-                .child(tailnet_name(palette, &tailnet.tailnet_name)),
+                .gap(px(space::XS + space::XXS))
+                .child(title_row)
+                .children(super::widgets::offline_notice(palette, enabled)),
         )
-        .children(super::widgets::offline_notice(palette, enabled))
         .children(auth_row)
         .child(header)
         .child(peers_section)
         .into_any_element()
 }
 
-/// Display title: the tailnet name, stepped down for long names (no
-/// mid-word wraps).
+/// Display title: the tailnet name, stepped down for long names (one line;
+/// anything longer still ends in an ellipsis).
 fn tailnet_name(palette: &ThemePalette, name: &str) -> Div {
     let text = if name.is_empty() {
         "Not joined".to_string()
@@ -514,27 +537,27 @@ fn tailnet_name(palette: &ThemePalette, name: &str) -> Div {
         escape_untrusted_text(name)
     };
     let (size, line) = match text.chars().count() {
-        0..=24 => (36.0, 42.0),
-        25..=36 => (28.0, 34.0),
-        _ => (22.0, 28.0),
+        0..=24 => super::locations::TITLE_SIZE,
+        25..=36 => (24.0, 30.0),
+        _ => (20.0, 26.0),
     };
     ui::display(palette, text)
         .text_size(px(size))
         .line_height(px(line))
 }
 
-/// Stacked mono label over a mono value (compact fact for inline strips).
-fn mini_fact(palette: &ThemePalette, label: &'static str, value: String) -> Div {
+/// Mono label then mono value on one line (compact fact row); a long value
+/// ends in an ellipsis rather than pushing the row wider.
+fn inline_fact(palette: &ThemePalette, label: &'static str, value: String) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(space::XS))
-        .child(ui::label_mono(palette, label))
-        .child(ui::code(palette, value))
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .min_w_0()
+        .child(ui::label_mono(palette, label).flex_none())
+        .child(ui::code(palette, value).min_w_0().truncate())
 }
-
-/// Smallest peer-list viewport; the page scrolls when the window is shorter.
-const MIN_LIST_H: f32 = 220.0;
 
 fn col_name() -> Div {
     div().flex_1().min_w(px(140.0)).overflow_hidden()
