@@ -1,7 +1,7 @@
 //! Onboarding background: 6 neon signal traces, mirrored top/bottom, that
 //! converge on a central dark medallion carrying the neutral Burrow emblem
-//! (rebuilt from `docs/design/ui/reference/onboarding-full.png` and
-//! `onboarding-traces/trace-*.svg`).
+//! (traced from an external editorial reference frame and its vectors;
+//! that third-party material is local only and not kept in the repository).
 //!
 //! Geometry lives in the reference's 1622 x 2000 px space (top half; the
 //! bottom half is mirrored about `y = 1000`, the medallion centre). It is

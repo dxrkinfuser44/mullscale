@@ -1,5 +1,5 @@
-// Port of the Figma "Chromatic metal" effect shader
-// (docs/design/ui/reference/chromatic-metal.md). Three passes:
+// Burrow's "Chromatic metal" effect shader (see
+// docs/design/ui/metal-pipeline.md). Three passes:
 //   fs_blur (direction = H), fs_blur (direction = V), fs_main.
 // The noise / height / gradient functions are a 1:1 port of the reference
 // WGSL; `src/cpu.rs` mirrors them on the CPU for unit tests.
@@ -41,7 +41,7 @@ struct MainParams {
     shade_pow: f32,     // rim shading falloff exponent
     tone_lo: f32,       // colour = mix(tone_lo, tone_hi, ramp)
     tone_hi: f32,
-    canvas_pad: f32,    // Figma canvas = shape bbox + this many logical px
+    canvas_pad: f32,    // effect canvas = shape bbox + this many logical px
     mask_sigma_px: f32, // edge-mask sigma in render-target px
     logical_w: f32,
     logical_h: f32,
@@ -200,7 +200,7 @@ fn aaLookup(h: f32) -> vec4f {
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let size = vec2f(textureDimensions(src_tex));
     let canvas_uv = in.pos.xy / size;
-    // Noise space follows Figma's effect canvas: the shape's bounding box
+    // Noise space follows the reference effect canvas: the shape's bounding box
     // grown by `canvas_pad` logical px (independent of our output padding).
     let logical = vec2f(params.logical_w, params.logical_h);
     let pad = vec2f(params.canvas_pad) / logical;

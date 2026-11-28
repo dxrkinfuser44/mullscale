@@ -15,11 +15,11 @@ Bare `§Cn` references below point to `deviations.md` §C (contract gaps). Every
 
 ---
 
-## 1. Visual Language & Asset Mapping (from Figma Riffs)
+## 1. Visual Language & Asset Mapping
 
-1. **Onboarding (`2cdb877f-48db-4fb1-9364-c13238007b14`)**: Deep obsidian `#050507` void, centered circular medallion (`burrow-emblem.svg`), and 6 mirrored pairs of neon circuit traces (`#FF2600`, `#FCD377`, `#FD7259`, `#00F6FF`, `#0004FF`, `#9900FF`) rendered with GPUI paths, outer glow, film grain, and animated light pulses converging toward the medallion. Represents traffic entering Burrow's fail-closed core and exiting through the verified WireGuard tunnel.
-2. **Main-App Ambient Background (`3b13930e-4e0b-478c-bc72-24f48b3c2542`)**: Real-time animated Bayer 8×8 ordered-dithered noise/gradient field (`dither_bg.rs`) rendered at 1/3 resolution and nearest-neighbour upscaled into a `RenderImage` at `0.10` opacity (dark) / `0.05` opacity (light). Capped at ≤ 30 fps, paused when unfocused/occluded, and frozen to a static frame when OS reduced-motion is enabled.
-3. **Object Assets & Typography (`764da6db-4055-4865-9b2d-a7d7285dcd75`)**:
+1. **Onboarding**: Deep obsidian `#050507` void, centered circular medallion (`burrow-emblem.svg`), and 6 mirrored pairs of neon circuit traces (`#FF2600`, `#FCD377`, `#FD7259`, `#00F6FF`, `#0004FF`, `#9900FF`) rendered with GPUI paths, outer glow, film grain, and animated light pulses converging toward the medallion. Represents traffic entering Burrow's fail-closed core and exiting through the verified WireGuard tunnel.
+2. **Main-App Ambient Background**: Real-time animated Bayer 8×8 ordered-dithered noise/gradient field (`dither_bg.rs`) rendered at 1/3 resolution and nearest-neighbour upscaled into a `RenderImage` at `0.10` opacity (dark) / `0.05` opacity (light). Capped at ≤ 30 fps, paused when unfocused/occluded, and frozen to a static frame when OS reduced-motion is enabled.
+3. **Object Assets & Typography**:
    - **Editorial Display Serif** (`font_family_display`) for Onboarding hero and empty-state titles only.
    - **UI Sans** (`font_family_sans`) for controls, navigation, descriptions and all warning/consequence prose.
    - **Technical Mono** (`font_family_mono`, uppercase `label_mono` with `0.08em` tracking) for status badges, versions and section labels; `code_mono` (not uppercased) for IPs, CIDRs, fwmarks, SSIDs, paths and rule ids — user-entered values are **never** case-transformed.

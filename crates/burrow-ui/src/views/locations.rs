@@ -9,8 +9,9 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, uniform_list,
 };
 
 use crate::state::{
@@ -21,9 +22,6 @@ use crate::theme::{ThemePalette, space};
 use crate::ui::{self, ButtonKind, tok};
 use crate::views::list::{self, LOC_ROW_H, LocHeading, LocRow, row_action, row_shell};
 use crate::views::{BurrowApp, current_mode};
-
-/// Smallest list viewport; the page scrolls when the window is shorter.
-const MIN_LIST_H: f32 = 240.0;
 
 pub fn render(
     app: &mut BurrowApp,
@@ -58,25 +56,31 @@ pub fn render(
         ));
     }
 
+    // Compact header so the relay list gets most of the window: one title
+    // row, the offline line tight under it, a one-line info strip.
+    let info = SharedString::from(format!(
+        "ℹ {} Changing location pauses tailnet connectivity briefly; traffic stays blocked until verified.",
+        location_note(mode, exit.as_deref())
+    ));
     let root = ui::page(palette, "LOCATIONS")
         .flex_1()
+        .min_h_0()
+        .gap(px(space::MD))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(space::SM))
-                .child(ui::label_mono(palette, "VPN EXIT"))
-                .child(ui::display(palette, "Locations")),
+                .gap(px(space::XS + space::XXS))
+                .child(page_title(
+                    palette,
+                    ui::display(palette, "Locations")
+                        .text_size(px(TITLE_SIZE.0))
+                        .line_height(px(TITLE_SIZE.1)),
+                    "VPN EXIT",
+                ))
+                .children(super::widgets::offline_notice(palette, enabled)),
         )
-        .children(super::widgets::offline_notice(palette, enabled))
-        .child(ui::strip_text(
-            palette,
-            StatusTone::Info,
-            format!(
-                "ℹ {} Changing location pauses tailnet connectivity briefly; traffic stays blocked until verified.",
-                location_note(mode, exit.as_deref())
-            ),
-        ))
+        .child(one_line_strip("loc-info", palette, StatusTone::Info, info))
         .child(
             div()
                 .flex()
@@ -120,7 +124,7 @@ pub fn render(
                 .id("loc-list")
                 .track_focus(&focus.clone().tab_stop(true))
                 .flex_1()
-                .min_h(px(MIN_LIST_H))
+                .min_h_0()
                 .w_full(),
             cx,
         )
@@ -133,6 +137,7 @@ pub fn render(
             .flex()
             .flex_col()
             .flex_1()
+            .min_h_0()
             .w_full()
             .min_w_0()
             .pt(px(space::XS))
@@ -145,8 +150,8 @@ pub fn render(
                     &[
                         ("↑ ↓", "MOVE"),
                         ("ENTER", "OPEN / USE"),
-                        ("SHIFT+ENTER", "USE ANY IN GROUP"),
-                        ("→ ←", "EXPAND / COLLAPSE"),
+                        ("SHIFT+ENTER", "ANY IN GROUP"),
+                        ("→ ←", "EXPAND"),
                         ("SPACE", "PIN"),
                         ("CTRL+K", "FILTER"),
                         ("ESC", "CLEAR"),
@@ -155,6 +160,53 @@ pub fn render(
             }),
     )
     .into_any_element()
+}
+
+/// Compact screen title: serif title with its mono kicker on the same row
+/// (Locations and Tailnet keep their header short so the list fills the
+/// window).
+pub(super) fn page_title(palette: &ThemePalette, title: Div, kicker: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(space::MD))
+        .min_w_0()
+        .child(title.min_w_0().truncate())
+        .child(
+            ui::label_mono(palette, kicker)
+                .flex_none()
+                .pb(px(space::XS + space::XXS)),
+        )
+}
+
+/// One line of text ending in an ellipsis, for a box whose width comes from
+/// its parent (`flex_1`). `line_clamp` rather than `truncate`, so the text
+/// is re-measured when that width changes.
+fn one_line<E: Styled>(el: E) -> E {
+    el.overflow_hidden().line_clamp(1).text_ellipsis()
+}
+
+/// Title size on the list screens (one step under `display`).
+pub(super) const TITLE_SIZE: (f32, f32) = (28.0, 34.0);
+
+/// Info strip held to one line: the text ends in an ellipsis and the full
+/// text is the tooltip.
+pub(super) fn one_line_strip(
+    id: &'static str,
+    palette: &ThemePalette,
+    tone: StatusTone,
+    text: SharedString,
+) -> Stateful<Div> {
+    let full = text.clone();
+    ui::strip(palette, tone)
+        .min_h(px(28.0))
+        .py(px(space::XS))
+        .id(id)
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+        })
+        .child(one_line(div().flex_1().min_w_0()).child(text))
 }
 
 /// Short chip labels so search and chips share one row.

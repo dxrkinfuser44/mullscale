@@ -1,8 +1,8 @@
 # Burrow UI Design Tokens
-# Derived from the three Figma Riffs:
-#   - Onboarding: 2cdb877f-48db-4fb1-9364-c13238007b14 (Obsidian void, central medallion, 6-pair neon signal traces)
-#   - Background: 3b13930e-4e0b-478c-bc72-24f48b3c2542 (Monochrome ordered-dither ambient texture)
-#   - Object Assets: 764da6db-4055-4865-9b2d-a7d7285dcd75 (Editorial serif + mono metadata + brushed-chrome 3D objects)
+# Burrow's own design tokens, covering its three visual pillars:
+#   - Onboarding: obsidian void, central medallion, 6-pair neon signal traces
+#   - Background: monochrome ordered-dither ambient texture
+#   - Object assets: editorial serif + mono metadata + brushed-chrome 3D objects
 #
 # Target framework: GPUI (Rust) + gpui-component.
 # Accessibility floor: WCAG 2.1 AA (>= 4.5:1 normal text, >= 3.0:1 large text & UI borders).
@@ -72,7 +72,7 @@ easing_decelerate = "cubic-bezier(0.0, 0.0, 0.2, 1.0)"
 reduced_motion_fallback = "static"
 
 [texture]
-# Riff 2 ordered-dither ambient layer. Must remain low-contrast so foreground text stays >= WCAG AA.
+# Background ordered-dither ambient layer. Must remain low-contrast so foreground text stays >= WCAG AA.
 dither_tile_asset = "assets/ui/bg-dither-tile.png"
 dither_opacity_dark = 0.10
 dither_opacity_light = 0.04
@@ -80,7 +80,7 @@ dither_interactive_dark = true
 dither_interactive_reduced_motion = false
 
 [metal_objects]
-# Riff 3 brushed-chrome sculptural accents (decorative/emblematic only; never sole status indicator).
+# Object-asset brushed-chrome sculptural accents (decorative/emblematic only; never sole status indicator).
 star  = "assets/ui/metal-star.svg"
 torus = "assets/ui/metal-torus.svg"
 pill  = "assets/ui/metal-pill.svg"
@@ -91,7 +91,7 @@ chrome_mid_dark  = "#6E747E"
 chrome_shadow    = "#262930"
 
 [signal_traces]
-# Riff 1 six-pair circuit-trace spectrum for Onboarding and active-tunnel visualizers.
+# Six-pair circuit-trace spectrum for Onboarding and active-tunnel visualizers.
 trace_dormant_dark  = "#1E2028"
 trace_dormant_light = "#D5DAE2"
 tip_red_orange = "#FF3B1F"

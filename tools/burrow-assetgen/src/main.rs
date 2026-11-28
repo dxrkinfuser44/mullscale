@@ -189,7 +189,7 @@ fn render(cli: RenderArgs) -> Result<()> {
         let ss = cli.supersample.unwrap_or(preset.supersample).max(1);
         let quant = cli.quant.unwrap_or(preset.quant).max(1);
         let rscale = scale * ss as f32;
-        // Blur sigma/radius are in Figma texels at 1x; scale with the render.
+        // Blur sigma/radius are in reference-effect texels at 1x; scale with the render.
         let sigma = cli.blur_strength.unwrap_or(preset.blur_strength) * rscale;
         let radius_cap = (32.0 * rscale).ceil() as i32;
         let radius = ((3.0 * sigma).ceil() as i32).min(radius_cap);
@@ -233,7 +233,7 @@ fn render(cli: RenderArgs) -> Result<()> {
                 png_out::quantize(&mut rgba, quant);
                 frames.push((dir.join(format!("frame_{i:03}.png")), rgba));
             }
-            // Poster: loop start (evolution 0, phase 0) = the static Figma look.
+            // Poster: loop start (evolution 0, phase 0) = the static (un-animated) look.
             let poster_rgba = frames[0].1.clone();
             frames.push((dir.join("poster.png"), poster_rgba));
 

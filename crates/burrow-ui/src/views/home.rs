@@ -1,7 +1,6 @@
 //! Screen 2: Home.
 //!
-//! Editorial layout matching the cover reference: mono uppercase micro
-//! labels, one large serif word per section, hairline rules instead of
+//! Editorial layout: mono uppercase micro labels, one large serif word per section, hairline rules instead of
 //! boxed cards, and a single left edge shared with the hero.
 
 use burrow_core::mode::RoutingMode;

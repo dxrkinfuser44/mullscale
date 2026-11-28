@@ -5,8 +5,8 @@
   "presets": [
     {
       "name": "glossy",
-      "description": "Polished chrome: crisp but anti-aliased gradient bands, darker rim, faint RGB fringe, no grain",
-      "noise_scale": 100.0,
+      "description": "Polished chrome: crisp but anti-aliased gradient bands, darker rim, faint RGB fringe, fine monochrome grain",
+      "noise_scale": 70.0,
       "roughness": 0.0,
       "objects": [
         {
@@ -69,14 +69,14 @@
     },
     {
       "name": "satin",
-      "description": "Soft inflated brushed chrome matching the Metal Objects cover: smooth white-to-grey bands, darker rim, fine monochrome grain",
+      "description": "Soft inflated brushed chrome: smooth white-to-grey bands, darker rim, fine monochrome grain",
       "noise_scale": 150.0,
       "roughness": 60.0,
       "objects": [
         {
           "name": "star",
-          "frames": 36,
-          "fps": 6,
+          "frames": 24,
+          "fps": 4,
           "width": 192,
           "height": 192,
           "scale": 1.0,
@@ -89,8 +89,8 @@
         },
         {
           "name": "torus",
-          "frames": 36,
-          "fps": 6,
+          "frames": 24,
+          "fps": 4,
           "width": 192,
           "height": 192,
           "scale": 1.0,
@@ -103,8 +103,8 @@
         },
         {
           "name": "pill",
-          "frames": 36,
-          "fps": 6,
+          "frames": 24,
+          "fps": 4,
           "width": 430,
           "height": 192,
           "scale": 1.0,
@@ -117,8 +117,8 @@
         },
         {
           "name": "seal",
-          "frames": 36,
-          "fps": 6,
+          "frames": 24,
+          "fps": 4,
           "width": 192,
           "height": 192,
           "scale": 1.0,

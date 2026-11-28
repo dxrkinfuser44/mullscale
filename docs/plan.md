@@ -14,17 +14,19 @@ The existing repository has a substantial React/Tauri app, a Windows-oriented Ru
 2. **Security foundation.** Threat-model the privileged service, daemon IPC, routing/firewall transitions, updater, SSID profile matching, split-tunnel selectors, diagnostics, and supply chain. Define abuse cases and security acceptance tests before implementation; carry the threat model through each phase.
 3. **P0 · Feasibility spikes.** On Linux, manually prove Mode A with nftables and policy routing; on Windows, prototype the WFP permit patch. Verify Tailscale underlay routing, route priorities and fwmark collisions, DNS behavior, netfilter compatibility, and MTU. Separately spike a pinned-GPUI window, tray icon, and tonic client against a stub service. **Gate:** tailnet ping works with Mullvad lockdown on both OSes and physical-interface capture confirms no leaks. Resolve any failed assumptions before proceeding.
 4. **P1 · Linux core and service.** Add the pinned Mullvad submodule and small patch series; implement `SetMeshIntegration`, `burrow-service`, orchestrator state machine and fail-closed ordering, tailscaled supervision/LocalAPI, `burrow.proto`, and the `burrow` CLI. Deliver Linux Modes A/B and namespace-based leak tests. **Gate:** A/B pass leak tests via CLI on Ubuntu, Debian, Fedora, and Arch.
-5. **P2 · GPUI MVP.** Build the unprivileged GPUI app pinned to an exact Zed revision, with gpui-component behind a thin UI module. Implement Home, Locations, Tailnet, Settings, IPC state streaming, tray menu, themes, and keyboard actions, following the provided Figma visual references throughout the app. Test Linux Wayland/X11 and Windows rendering. **Gate:** daily-driver Linux MVP with at least half of daemon settings reachable.
+5. **P2 · GPUI MVP.** Build the unprivileged GPUI app pinned to an exact Zed revision, with gpui-component behind a thin UI module. Implement Home, Locations, Tailnet, Settings, IPC state streaming, tray menu, themes, and keyboard actions, following Burrow's visual direction (below) throughout the app. Test Linux Wayland/X11 and Windows rendering. **Gate:** daily-driver Linux MVP with at least half of daemon settings reachable.
 6. **P3 · Windows core.** Implement the patched WFP permits, adapter-LUID tracking and refresh, tailscaled adopt-or-install flow, Mode B split-tunnel integration, Windows service behavior, and MSI/Hyper-V test prototype. **Gate:** Windows passes leak and chaos suites.
 7. **P4 · Feature parity and QoL.** Complete Mullvad/Tailscale feature coverage and Modes C/D; add per-network auto mode, per-SSID routing/protocol profiles, IP/CIDR and executable-file split-tunnel selectors, path inspector, leak panel, diagnostics, notifications, and parity checks generated from management RPC and LocalAPI method lists. **Gate:** coverage check reaches 100% and cross-platform chaos tests pass.
 8. **P5 · Hardening and release.** Add upstream-drift and compatibility CI, `cargo deny`/`cargo audit`, checksum verification, reproducible-build work where supported, signed updates, and deb/rpm/AUR/MSI packaging. Document operational/security behavior. **Gate:** beta issues triaged and no open leak bugs before v1.0.
 
 ## UI visual direction
 
-- Intro/onboarding reference: [Figma Riff](https://www.figma.com/riffs/2cdb877f-48db-4fb1-9364-c13238007b14).
-- Main-app background/reference: [Figma Riff](https://www.figma.com/riffs/3b13930e-4e0b-478c-bc72-24f48b3c2542).
-- Object assets: [Figma Riff](https://www.figma.com/riffs/764da6db-4055-4865-9b2d-a7d7285dcd75).
-- Use these as the visual source for onboarding, shell/background treatment, and object assets; extend the same visual language (layout, typography, color, spacing, and icon/illustration treatment) consistently to every remaining screen. Do not copy reference-only elements that undermine security clarity or accessibility.
+Burrow's own design direction, specified in `docs/design/ui/design-tokens.toml` and `docs/design/ui/screens.md`, has three pillars:
+
+- **Onboarding:** an obsidian void with a central medallion and six-pair neon signal traces that animate toward it.
+- **Main-app background:** a low-contrast monochrome ordered-dither ambient texture behind the shell.
+- **Object assets:** an editorial serif with mono metadata, plus brushed-chrome sculptural objects (star, torus, pill, seal) rendered offline by `burrow-assetgen`.
+- Extend the same visual language (layout, typography, color, spacing, and icon/illustration treatment) consistently to every remaining screen. Decorative elements must never undermine security clarity or accessibility.
 
 ## Network profiles and split tunnelling
 
