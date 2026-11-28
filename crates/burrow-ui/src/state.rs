@@ -1212,6 +1212,10 @@ pub struct AppViewModel {
     /// When the last `State` was applied (liveness).
     pub last_state_at: Option<Instant>,
     pub ipc_status: IpcConnectionState,
+    /// Connected status older than this is shown as stale. Defaults to
+    /// [`STALE_AFTER`]; a client that slows the liveness probe while hidden
+    /// (`ipc::IpcServiceHandle::set_background`) widens it to match.
+    pub stale_after: Duration,
     pub recent_events: VecDeque<v1::Event>,
     pub relays: Vec<v1::RelayCountry>,
     pub pinned_relays: Vec<String>,
@@ -1268,6 +1272,7 @@ impl Default for AppViewModel {
             service_state: default_offline_state(),
             last_state_at: None,
             ipc_status: IpcConnectionState::default(),
+            stale_after: STALE_AFTER,
             recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
             relays: Vec::new(),
             pinned_relays: Vec::new(),
@@ -1403,7 +1408,9 @@ impl AppViewModel {
     pub fn health_at(&self, now: Instant) -> ServiceHealth {
         match self.ipc_status {
             IpcConnectionState::Connected => match self.last_state_at {
-                Some(t) if now.saturating_duration_since(t) <= STALE_AFTER => ServiceHealth::Live,
+                Some(t) if now.saturating_duration_since(t) <= self.stale_after => {
+                    ServiceHealth::Live
+                }
                 _ => ServiceHealth::Stale,
             },
             IpcConnectionState::Connecting { .. } => ServiceHealth::Connecting,
