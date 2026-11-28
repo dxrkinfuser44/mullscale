@@ -1,5 +1,5 @@
-//! `compare`: crops a region of a reference image (e.g. one object on
-//! cover-page2.png), scales a rendered frame (composited over the
+//! `compare`: crops a region of a locally supplied reference image (e.g. one
+//! object in it), scales a rendered frame (composited over the
 //! reference's background) to the same size and reports look metrics.
 //! Patterns are noise-driven, so the distribution metrics (luminance
 //! histogram distance, chroma, grain, edge sharpness) matter more than the
@@ -13,11 +13,12 @@ use anyhow::{Context, Result, bail};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct CompareArgs {
-    /// Reference PNG.
-    #[arg(long, default_value = "docs/design/ui/reference/cover-page2.png")]
+    /// Reference PNG supplied locally (not in the repository; third-party
+    /// reference images must never be committed).
+    #[arg(long)]
     reference: PathBuf,
     /// Reference region `x,y,w,h` in px.
-    #[arg(long, value_delimiter = ',', num_args = 4)]
+    #[arg(long, value_delimiter = ',', required = true)]
     rect: Vec<u32>,
     /// Rendered frame (straight-alpha RGBA PNG).
     #[arg(long)]

@@ -70,6 +70,6 @@ The repository's Tauri/React app (`src/`, `src-tauri/`, `index.html`, Vite/Tailw
 | `src-tauri/src/events/`, `state/` (Tauri event bus, shared state) | **Retire**; replaced by `SubscribeState`/`SubscribeEvents` streams and the orchestrator snapshot. | `burrow.v1` streams |
 | `src-tauri/src/tray/` | **Retire**; tray is part of the GPUI client. Tray icon states (connected/partial/idle) map to `ProtectionStatus`. | `burrow-ui` |
 | `src-tauri/src/updater.rs` (unverified download/install) | **Retire**; unsafe by the threat model (no signature verification). Signed, service-verified updates come in P5. | P5 |
-| `src/` React UI (`App.tsx`, stores, `services/api.ts`) | **Retire**; GPUI replaces it. Screen inventory may inform GPUI screens; visual direction comes from the Figma references in `docs/plan.md`. | `burrow-ui` |
+| `src/` React UI (`App.tsx`, stores, `services/api.ts`) | **Retire**; GPUI replaces it. Screen inventory may inform GPUI screens; visual direction comes from Burrow's design direction in `docs/plan.md` and `docs/design/ui/`. | `burrow-ui` |
 | `src/main.rs` (root stub "hello world") | Orphaned by the virtual workspace; harmless, left untouched. | — |
 | `icons/`, `src-tauri/icons/` (app + tray `.ico`/`.png`) | **Reuse candidates** subject to the rebrand (no upstream trademarks). | `burrow-ui` assets |

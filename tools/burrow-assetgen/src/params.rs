@@ -1,11 +1,11 @@
-//! Shader parameters (Figma units, defaults from chromatic-metal.md), the
+//! Shader parameters (reference-effect units and defaults), the
 //! named presets and the loop animation.
 
 use std::f32::consts::TAU;
 
 use anyhow::{Result, bail};
 
-/// Main-pass parameters, in the same units as the Figma shader UI, plus the
+/// Main-pass parameters, in the same units as the reference effect, plus the
 /// Burrow extensions (all neutral in [`MetalParams::DEFAULT`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MetalParams {
@@ -47,7 +47,7 @@ pub(crate) struct MetalParams {
     /// Burrow: output tone range; colour = mix(tone_lo, tone_hi, ramp).
     pub(crate) tone_lo: f32,
     pub(crate) tone_hi: f32,
-    /// Burrow: Figma effect canvas = shape bbox + this many logical px.
+    /// Burrow: effect canvas = shape bbox + this many logical px.
     pub(crate) canvas_pad: f32,
     /// Per render: edge-mask Gaussian sigma in render-target px.
     pub(crate) mask_sigma_px: f32,
@@ -67,7 +67,7 @@ impl Default for MetalParams {
 pub(crate) const MAIN_PARAM_FLOATS: usize = 32;
 
 impl MetalParams {
-    /// chromatic-metal.md defaults (Burrow extensions neutral).
+    /// Reference-effect defaults (Burrow extensions neutral).
     pub(crate) const DEFAULT: Self = Self {
         height_intensity: 100.0,
         roughness: 0.0,
@@ -188,22 +188,25 @@ pub(crate) struct Preset {
     pub(crate) quant: u8,
 }
 
-/// Looks fitted against docs/design/ui/reference/cover-page2.png with
+/// Looks fitted against a local, untracked reference image with
 /// `burrow-assetgen compare` (see docs/design/ui/metal-pipeline.md).
 pub(crate) const PRESETS: [Preset; 2] = [
     Preset {
         name: "glossy",
-        description: "Polished chrome: crisp but anti-aliased gradient bands, darker rim, faint RGB fringe, no grain",
+        description: "Polished chrome: crisp but anti-aliased gradient bands, darker rim, faint RGB fringe, fine monochrome grain",
         params: MetalParams {
-            noise_scale: 100.0,
+            noise_scale: 70.0,
             roughness: 0.0,
-            stop_soft: 0.06,
+            gradient_repeats: 3.0,
+            gradient_offset: -15.0,
+            stop_soft: 0.03,
             fringe: 0.08,
-            grain_lum: 0.0,
+            grain_freq: 0.5,
+            grain_lum: 0.03,
             shade: 0.45,
             shade_pow: 2.5,
-            tone_lo: 0.06,
-            tone_hi: 0.98,
+            tone_lo: 0.04,
+            tone_hi: 1.0,
             ..MetalParams::DEFAULT
         },
         blur_strength: 7.5,
@@ -211,11 +214,11 @@ pub(crate) const PRESETS: [Preset; 2] = [
         fps: 8,
         scale: 2.0,
         supersample: 2,
-        quant: 8,
+        quant: 16,
     },
     Preset {
         name: "satin",
-        description: "Soft inflated brushed chrome matching the Metal Objects cover: smooth white-to-grey bands, darker rim, fine monochrome grain",
+        description: "Soft inflated brushed chrome: smooth white-to-grey bands, darker rim, fine monochrome grain",
         params: MetalParams {
             noise_scale: 150.0,
             roughness: 60.0,
@@ -229,11 +232,11 @@ pub(crate) const PRESETS: [Preset; 2] = [
             ..MetalParams::DEFAULT
         },
         blur_strength: 7.5,
-        frames: 36,
-        fps: 6,
+        frames: 24,
+        fps: 4,
         scale: 1.0,
         supersample: 4,
-        quant: 5,
+        quant: 8,
     },
 ];
 
@@ -290,6 +293,19 @@ mod tests {
             assert_eq!(p.frames, p.fps * 6, "{}", p.name);
             assert!(p.supersample >= 1);
         }
+    }
+
+    #[test]
+    fn glossy_breaks_the_flat_white_plateaus() {
+        let g = PRESETS[0];
+        // The chrome gradient ramp spends a large fraction of [0, 1] at pure
+        // #FFFFFF, so without grain perturbation some mid-loop frames land in
+        // the white plateaus and read as a soft white blob. The glossy preset
+        // must therefore add luminance grain after the ramp.
+        assert!(
+            g.params.grain_lum > 0.0,
+            "glossy must add luminance grain to break the white plateaus"
+        );
     }
 
     #[test]
