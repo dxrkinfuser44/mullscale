@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 319b0d19f77289ebc012e7087df66cae68f8fead7d6033690ff008fae20ba640 # shrinks to events = [FileObserved(Present(ExecutableIdentity { file_id: Some(FileId { volume: 1, file: 0 }), sha256: Some([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]) })), FileObserved(Missing), FileObserved(Present(ExecutableIdentity { file_id: Some(FileId { volume: 1, file: 0 }), sha256: Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }))]

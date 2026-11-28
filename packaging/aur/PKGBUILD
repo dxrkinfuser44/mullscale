@@ -1,0 +1,51 @@
+# Maintainer: Burrow Maintainers <maintainers@burrow.example>
+pkgname=burrow
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Coordinated Mullvad VPN and Tailscale mesh client"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mullscale/mullscale"
+license=('GPL-3.0-only')
+depends=('iproute2' 'nftables' 'systemd')
+makedepends=('cargo' 'rust' 'python')
+options=('!lto')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+_rust_target() {
+  case "${CARCH}" in
+    x86_64) echo "x86_64-unknown-linux-gnu" ;;
+    aarch64) echo "aarch64-unknown-linux-gnu" ;;
+    *) return 1 ;;
+  esac
+}
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  local target
+  target="$(_rust_target)"
+  scripts/ci/verify-checksums.sh --target "${target}" --dir "target/bundle/${target}"
+  cargo fetch --locked --target "${target}"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  local target
+  target="$(_rust_target)"
+  source scripts/ci/repro-env.sh
+  cargo build --release --frozen --target "${target}" -p burrow-service -p burrow-cli -p burrow-ui
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  local target
+  target="$(_rust_target)"
+
+  install -Dm755 "target/${target}/release/burrow-service" "${pkgdir}/usr/bin/burrow-service"
+  install -Dm755 "target/${target}/release/burrow" "${pkgdir}/usr/bin/burrow"
+  install -Dm755 "target/${target}/release/burrow-ui" "${pkgdir}/usr/bin/burrow-ui"
+  install -Dm755 "target/bundle/${target}/tailscaled" "${pkgdir}/usr/lib/burrow/tailscaled"
+  install -Dm755 "target/bundle/${target}/burrow-mullvad-daemon" "${pkgdir}/usr/lib/burrow/burrow-mullvad-daemon"
+  install -Dm644 "packaging/systemd/burrow-service.service" "${pkgdir}/usr/lib/systemd/system/burrow-service.service"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

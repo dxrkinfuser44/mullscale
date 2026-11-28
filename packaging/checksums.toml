@@ -1,0 +1,52 @@
+# Pinned SHA-256 checksums for bundled third-party binaries.
+# Packaging builds MUST run scripts/ci/verify-checksums.{sh,ps1} and fail closed
+# on any missing file, unpinned digest, or SHA-256 mismatch.
+
+schema_version = 1
+
+[upstream.tailscaled]
+version = "1.82.0"
+source = "https://pkgs.tailscale.com/stable/"
+license = "BSD-3-Clause"
+
+[upstream.mullvad_daemon]
+version = "2025.5"
+submodule = "third_party/mullvadvpn-app"
+patch_dir = "patches/mullvad"
+license = "GPL-3.0-only"
+
+[[artifacts]]
+name = "tailscaled"
+target = "x86_64-unknown-linux-gnu"
+filename = "tailscaled"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "x86_64-unknown-linux-gnu"
+filename = "burrow-mullvad-daemon"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "tailscaled"
+target = "aarch64-unknown-linux-gnu"
+filename = "tailscaled"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "aarch64-unknown-linux-gnu"
+filename = "burrow-mullvad-daemon"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "tailscaled"
+target = "x86_64-pc-windows-msvc"
+filename = "tailscaled.exe"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "x86_64-pc-windows-msvc"
+filename = "burrow-mullvad-daemon.exe"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"

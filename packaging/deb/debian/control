@@ -1,0 +1,16 @@
+Source: burrow
+Section: net
+Priority: optional
+Maintainer: Burrow Maintainers <maintainers@burrow.example>
+Build-Depends: debhelper-compat (= 13), dh-sequence-systemd, cargo, rustc, pkg-config, python3
+Standards-Version: 4.6.2
+Homepage: https://github.com/mullscale/mullscale
+Rules-Requires-Root: no
+
+Package: burrow
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, iproute2, nftables, systemd
+Description: Coordinated Mullvad VPN and Tailscale mesh client
+ Burrow coordinates a lightly patched Mullvad daemon and an unmodified
+ tailscaled daemon via the privileged burrow-service, enforcing fail-closed
+ routing and firewall policy across desktop and CLI clients.

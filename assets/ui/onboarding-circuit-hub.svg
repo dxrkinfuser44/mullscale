@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">
+  <defs>
+    <radialGradient id="hub-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1D1F26"/>
+      <stop offset="100%" stop-color="#0D0E12"/>
+    </radialGradient>
+    <linearGradient id="tip-red" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF3B1F"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tip-amber" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F2C94C"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tip-coral" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F27059"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tip-cyan" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22E3E8"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tip-cobalt" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1F51FF"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tip-violet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#8F2EFF"/>
+      <stop offset="100%" stop-color="#1E2028" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="600" fill="#050507"/>
+  <!-- Top 6 symmetrical circuit traces -->
+  <g fill="none" stroke="#1E2028" stroke-width="2" stroke-linecap="round">
+    <path d="M 40 0 L 40 42 Q 40 60 58 64 L 320 130 Q 344 136 344 160 L 344 250"/>
+    <path d="M 160 0 L 160 36 Q 160 56 178 64 L 344 128 Q 362 135 362 158 L 362 250"/>
+    <path d="M 272 0 L 272 34 Q 272 52 288 64 L 366 122 Q 380 133 380 154 L 380 250"/>
+    <path d="M 528 0 L 528 34 Q 528 52 512 64 L 434 122 Q 420 133 420 154 L 420 250"/>
+    <path d="M 640 0 L 640 36 Q 640 56 622 64 L 456 128 Q 438 135 438 158 L 438 250"/>
+    <path d="M 760 0 L 760 42 Q 760 60 742 64 L 480 130 Q 456 136 456 160 L 456 250"/>
+    <!-- Bottom 6 symmetrical circuit traces -->
+    <path d="M 40 600 L 40 558 Q 40 540 58 536 L 320 470 Q 344 464 344 440 L 344 350"/>
+    <path d="M 160 600 L 160 564 Q 160 544 178 536 L 344 472 Q 362 465 362 442 L 362 350"/>
+    <path d="M 272 600 L 272 566 Q 272 548 288 536 L 366 478 Q 380 467 380 446 L 380 350"/>
+    <path d="M 528 600 L 528 566 Q 528 548 512 536 L 434 478 Q 420 467 420 446 L 420 350"/>
+    <path d="M 640 600 L 640 564 Q 640 544 622 536 L 456 472 Q 438 465 438 442 L 438 350"/>
+    <path d="M 760 600 L 760 558 Q 760 540 742 536 L 480 470 Q 456 464 456 440 L 456 350"/>
+  </g>
+  <!-- Glowing multi-spectrum entry/exit tips -->
+  <g fill="none" stroke-width="3" stroke-linecap="round">
+    <path d="M 40 0 L 40 42 Q 40 52 46 58" stroke="url(#tip-red)"/>
+    <path d="M 160 0 L 160 36 Q 160 48 168 56" stroke="url(#tip-amber)"/>
+    <path d="M 272 0 L 272 34 Q 272 46 280 54" stroke="url(#tip-coral)"/>
+    <path d="M 528 0 L 528 34 Q 528 46 520 54" stroke="url(#tip-cyan)"/>
+    <path d="M 640 0 L 640 36 Q 640 48 632 56" stroke="url(#tip-cobalt)"/>
+    <path d="M 760 0 L 760 42 Q 760 52 754 58" stroke="url(#tip-violet)"/>
+
+    <path d="M 40 600 L 40 558 Q 40 548 46 542" stroke="#FF3B1F" stroke-opacity="0.85"/>
+    <path d="M 160 600 L 160 564 Q 160 552 168 544" stroke="#F2C94C" stroke-opacity="0.85"/>
+    <path d="M 272 600 L 272 566 Q 272 554 280 546" stroke="#F27059" stroke-opacity="0.85"/>
+    <path d="M 528 600 L 528 566 Q 528 554 520 546" stroke="#22E3E8" stroke-opacity="0.85"/>
+    <path d="M 640 600 L 640 564 Q 640 552 632 544" stroke="#1F51FF" stroke-opacity="0.85"/>
+    <path d="M 760 600 L 760 558 Q 760 548 754 542" stroke="#8F2EFF" stroke-opacity="0.85"/>
+  </g>
+  <!-- Central Medallion -->
+  <circle cx="400" cy="300" r="64" fill="url(#hub-glow)" stroke="#2A2D36" stroke-width="2"/>
+  <circle cx="400" cy="300" r="56" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+</svg>

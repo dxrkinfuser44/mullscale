@@ -3,7 +3,7 @@ name = "mullscale"
 version = "0.1.0"
 edition = "2021"
 description = "Unified Tailscale + Mullvad VPN Client for Windows"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 repository = "https://github.com/mullscale/mullscale"
 
 [build-dependencies]

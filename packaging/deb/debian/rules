@@ -1,0 +1,29 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+
+DEB_HOST_GNU_TYPE ?= $(shell dpkg-architecture -qDEB_HOST_GNU_TYPE)
+ifeq ($(DEB_HOST_GNU_TYPE),aarch64-linux-gnu)
+  RUST_TARGET := aarch64-unknown-linux-gnu
+else
+  RUST_TARGET := x86_64-unknown-linux-gnu
+endif
+
+%:
+	dh $@ --with systemd
+
+override_dh_auto_build:
+	bash -c 'source scripts/ci/repro-env.sh && \
+	  scripts/ci/verify-checksums.sh --target "$(RUST_TARGET)" --dir "target/bundle/$(RUST_TARGET)" && \
+	  cargo build --release --locked --target "$(RUST_TARGET)" -p burrow-service -p burrow-cli -p burrow-ui'
+
+override_dh_auto_install:
+	install -Dm755 "target/$(RUST_TARGET)/release/burrow-service" debian/burrow/usr/bin/burrow-service
+	install -Dm755 "target/$(RUST_TARGET)/release/burrow" debian/burrow/usr/bin/burrow
+	install -Dm755 "target/$(RUST_TARGET)/release/burrow-ui" debian/burrow/usr/bin/burrow-ui
+	install -Dm755 "target/bundle/$(RUST_TARGET)/tailscaled" debian/burrow/usr/lib/burrow/tailscaled
+	install -Dm755 "target/bundle/$(RUST_TARGET)/burrow-mullvad-daemon" debian/burrow/usr/lib/burrow/burrow-mullvad-daemon
+	install -Dm644 packaging/systemd/burrow-service.service debian/burrow/lib/systemd/system/burrow-service.service
+	install -Dm644 LICENSE debian/burrow/usr/share/doc/burrow/copyright
+
+override_dh_installsystemd:
+	dh_installsystemd --name=burrow-service

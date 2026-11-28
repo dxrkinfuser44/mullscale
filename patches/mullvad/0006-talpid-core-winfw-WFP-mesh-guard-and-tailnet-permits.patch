@@ -1,0 +1,1311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 10:25:31 +1100
+Subject: [PATCH 6/8] talpid-core/winfw: WFP mesh guard and tailnet permits
+ (Windows)
+
+Add WinFw_SetMeshPolicy and Firewall::set_mesh_policy() on Windows.
+While a mesh policy is set, every applied WFP policy additionally
+contains:
+
+- In every state: block (baseline sublayer, weight above all regular
+  permits) non-loopback traffic to/from the tailnet ranges on every
+  interface except the mesh interface (every interface when there is
+  no permit).
+- In the connected state only, and only for a known non-zero mesh
+  interface LUID: permit tailnet traffic on the mesh interface, and DNS
+  to the listed tailnet resolvers (DNS sublayer).
+
+The policy is validated before it is handed to WinFw. A mesh LUID that
+does not exist, or that equals the tunnel interface, fails the
+connected policy (fail closed).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ talpid-core/src/firewall/mod.rs               |   2 +-
+ talpid-core/src/firewall/windows/mod.rs       |  63 +++++-
+ talpid-core/src/firewall/windows/winfw/mod.rs | 124 +++++++++++-
+ talpid-core/src/firewall/windows/winfw/sys.rs |  23 +++
+ windows/winfw/src/winfw/fwcontext.cpp         |  38 ++++
+ windows/winfw/src/winfw/fwcontext.h           |  18 ++
+ windows/winfw/src/winfw/mullvadguids.cpp      | 141 +++++++++++++
+ windows/winfw/src/winfw/mullvadguids.h        |  15 ++
+ .../winfw/rules/mesh/blocktailnetleaks.cpp    | 129 ++++++++++++
+ .../src/winfw/rules/mesh/blocktailnetleaks.h  |  38 ++++
+ .../src/winfw/rules/mesh/permittailnet.cpp    | 190 ++++++++++++++++++
+ .../src/winfw/rules/mesh/permittailnet.h      |  48 +++++
+ windows/winfw/src/winfw/winfw.cpp             |  82 ++++++++
+ windows/winfw/src/winfw/winfw.def             |   1 +
+ windows/winfw/src/winfw/winfw.h               |  48 +++++
+ windows/winfw/src/winfw/winfw.vcxproj         |   4 +
+ windows/winfw/src/winfw/winfw.vcxproj.filters |  15 ++
+ 17 files changed, 975 insertions(+), 4 deletions(-)
+ create mode 100644 windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.cpp
+ create mode 100644 windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.h
+ create mode 100644 windows/winfw/src/winfw/rules/mesh/permittailnet.cpp
+ create mode 100644 windows/winfw/src/winfw/rules/mesh/permittailnet.h
+
+diff --git a/talpid-core/src/firewall/mod.rs b/talpid-core/src/firewall/mod.rs
+index 5ea20cb03d..638b57cf3f 100644
+--- a/talpid-core/src/firewall/mod.rs
++++ b/talpid-core/src/firewall/mod.rs
+@@ -380,7 +380,7 @@ impl Firewall {
+ 
+     /// Burrow: set the mesh integration policy (`None` disables mesh integration). Takes effect
+     /// the next time a policy is applied, which the caller is responsible for.
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
+     pub fn set_mesh_policy(
+         &mut self,
+         mesh: Option<talpid_types::net::mesh::MeshPolicy>,
+diff --git a/talpid-core/src/firewall/windows/mod.rs b/talpid-core/src/firewall/windows/mod.rs
+index 358d03f398..aa88f42c87 100644
+--- a/talpid-core/src/firewall/windows/mod.rs
++++ b/talpid-core/src/firewall/windows/mod.rs
+@@ -3,7 +3,7 @@ use std::{net::IpAddr, sync::LazyLock};
+ use talpid_tunnel::TunnelMetadata;
+ use talpid_types::{
+     ErrorExt,
+-    net::{AllowedEndpoint, AllowedTunnelTraffic},
++    net::{AllowedEndpoint, AllowedTunnelTraffic, mesh::MeshPolicy},
+     tunnel::FirewallPolicyError,
+ };
+ use widestring::WideCString;
+@@ -74,6 +74,10 @@ pub enum Error {
+     /// Failure to reset firewall policies
+     #[error("Failed to reset firewall policies")]
+     ResettingPolicy(#[source] FirewallPolicyError),
++
++    /// Burrow: failure to set the mesh integration policy
++    #[error("Failed to set mesh integration policy")]
++    SettingMeshPolicy(#[source] FirewallPolicyError),
+ }
+ 
+ /// The Windows implementation for the firewall.
+@@ -82,11 +86,16 @@ pub struct Firewall {
+     ///
+     /// This should only very cautiously be turned off.
+     persist: bool,
++    /// Burrow: mesh integration policy, combined with every applied policy by WinFw.
++    mesh: Option<MeshPolicy>,
+ }
+ 
+ impl Default for Firewall {
+     fn default() -> Self {
+-        Self { persist: true }
++        Self {
++            persist: true,
++            mesh: None,
++        }
+     }
+ }
+ 
+@@ -205,6 +214,54 @@ impl Firewall {
+         self.persist = persist;
+     }
+ 
++    /// Burrow: set the mesh integration policy. Takes effect the next time a policy is applied.
++    pub fn set_mesh_policy(&mut self, mesh: Option<MeshPolicy>) -> Result<(), Error> {
++        if let Some(mesh) = &mesh {
++            // Defense in depth: never hand an unvalidated policy to WinFw.
++            mesh.validate_for(talpid_types::net::mesh::MeshPlatform::Windows)
++                .map_err(|error| {
++                    log::error!("Rejecting invalid mesh policy: {error}");
++                    Error::SettingMeshPolicy(FirewallPolicyError::Generic)
++                })?;
++        }
++        winfw::set_mesh_policy(mesh.as_ref()).map_err(Error::SettingMeshPolicy)?;
++        self.mesh = mesh;
++        Ok(())
++    }
++
++    /// Burrow: fail closed unless the mesh interface exists and is not the tunnel interface.
++    fn check_mesh_interface(&self, tunnel_interface: &str) -> Result<(), FirewallPolicyError> {
++        use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
++
++        let Some(interface) = self.mesh.as_ref().and_then(|mesh| mesh.interface.as_ref()) else {
++            return Ok(());
++        };
++        let mesh_luid = NET_LUID_LH {
++            Value: interface.luid,
++        };
++        if let Err(error) = talpid_windows::net::index_from_luid(&mesh_luid) {
++            log::error!(
++                "{}",
++                error.display_chain_with_msg("Mesh interface LUID does not exist")
++            );
++            return Err(FirewallPolicyError::Generic);
++        }
++        let tunnel_luid =
++            talpid_windows::net::luid_from_alias(tunnel_interface).map_err(|error| {
++                log::error!(
++                    "{}",
++                    error.display_chain_with_msg("Failed to obtain tunnel interface LUID")
++                );
++                FirewallPolicyError::Generic
++            })?;
++        // SAFETY: Every bit pattern is a valid `u64`.
++        if unsafe { tunnel_luid.Value } == interface.luid {
++            log::error!("The mesh interface must not be the tunnel interface");
++            return Err(FirewallPolicyError::Generic);
++        }
++        Ok(())
++    }
++
+     fn set_connecting_state(
+         &mut self,
+         peer_endpoints: &[AllowedEndpoint],
+@@ -237,6 +294,8 @@ impl Firewall {
+     ) -> Result<(), Error> {
+         log::trace!("Applying 'connected' firewall policy");
+         let tunnel_interface = &tunnel_metadata.interface;
++        self.check_mesh_interface(tunnel_interface)
++            .map_err(Error::ApplyingConnectedPolicy)?;
+         winfw::apply_policy_connected(
+             peer_endpoints,
+             exit_endpoint_ip,
+diff --git a/talpid-core/src/firewall/windows/winfw/mod.rs b/talpid-core/src/firewall/windows/winfw/mod.rs
+index 8bc69291a2..326c9c9ddb 100644
+--- a/talpid-core/src/firewall/windows/winfw/mod.rs
++++ b/talpid-core/src/firewall/windows/winfw/mod.rs
+@@ -2,7 +2,10 @@
+ 
+ use super::{AllowedEndpoint, AllowedTunnelTraffic, Error, WideCString, widestring_ip};
+ use std::{net::IpAddr, ptr};
+-use talpid_types::{net::TransportProtocol, tunnel::FirewallPolicyError};
++use talpid_types::{
++    net::{TransportProtocol, mesh::MeshPolicy},
++    tunnel::FirewallPolicyError,
++};
+ 
+ mod sys;
+ use sys::*;
+@@ -317,6 +320,77 @@ pub(super) fn apply_policy_connected(
+     result.into_result()
+ }
+ 
++/// Burrow: owned buffers backing a [WinFwMeshPolicy].
++pub(super) struct WinFwMeshPolicyContainer {
++    interface_luid: u64,
++    _network_addresses: Vec<WideCString>,
++    networks: Vec<WinFwIpNetwork>,
++    _dns_servers: Vec<WideCString>,
++    dns_server_ptrs: Vec<*const u16>,
++}
++
++impl WinFwMeshPolicyContainer {
++    pub fn new(mesh: &MeshPolicy) -> Self {
++        let network_addresses: Vec<WideCString> = mesh
++            .tailnet_networks
++            .iter()
++            .map(|network| widestring_ip(network.network()))
++            .collect();
++        let networks = mesh
++            .tailnet_networks
++            .iter()
++            .zip(&network_addresses)
++            .map(|(network, address)| WinFwIpNetwork {
++                address: address.as_ptr(),
++                prefix_length: network.prefix(),
++            })
++            .collect();
++        let dns_servers: Vec<WideCString> = mesh
++            .tailnet_dns_servers
++            .iter()
++            .copied()
++            .map(widestring_ip)
++            .collect();
++        let dns_server_ptrs = dns_servers.iter().map(|server| server.as_ptr()).collect();
++
++        WinFwMeshPolicyContainer {
++            interface_luid: mesh
++                .interface
++                .as_ref()
++                .map_or(0, |interface| interface.luid),
++            _network_addresses: network_addresses,
++            networks,
++            _dns_servers: dns_servers,
++            dns_server_ptrs,
++        }
++    }
++
++    /// The returned value borrows from `self`.
++    pub fn as_ffi(&self) -> WinFwMeshPolicy {
++        WinFwMeshPolicy {
++            interface_luid: self.interface_luid,
++            tailnet_networks: self.networks.as_ptr(),
++            num_tailnet_networks: self.networks.len(),
++            tailnet_dns_servers: self.dns_server_ptrs.as_ptr(),
++            num_tailnet_dns_servers: self.dns_server_ptrs.len(),
++        }
++    }
++}
++
++/// Burrow: set the mesh integration policy, which is combined with every subsequently applied
++/// policy. Does not reapply the active policy.
++pub(super) fn set_mesh_policy(mesh: Option<&MeshPolicy>) -> Result<(), FirewallPolicyError> {
++    let container = mesh.map(WinFwMeshPolicyContainer::new);
++    let policy = container.as_ref().map(WinFwMeshPolicyContainer::as_ffi);
++    let policy_ptr = policy.as_ref().map_or(ptr::null(), ptr::from_ref);
++    // SAFETY: `policy_ptr` is either null or points to a `WinFwMeshPolicy` whose buffers are
++    // owned by `container`, which outlives this call. WinFw copies the data.
++    let result = unsafe { WinFw_SetMeshPolicy(policy_ptr) };
++    drop(policy);
++    drop(container);
++    result.into_result()
++}
++
+ impl From<AllowedEndpoint> for WinFwAllowedEndpointContainer {
+     fn from(endpoint: AllowedEndpoint) -> Self {
+         let clients = endpoint
+@@ -360,6 +434,54 @@ impl From<TransportProtocol> for WinFwProt {
+     }
+ }
+ 
++#[cfg(test)]
++mod mesh_test {
++    use super::*;
++    use talpid_types::net::mesh::MeshInterface;
++    use widestring::WideCStr;
++
++    fn read_wide(ptr: *const u16) -> String {
++        // SAFETY: Only called on pointers produced by `WinFwMeshPolicyContainer`.
++        unsafe { WideCStr::from_ptr_str(ptr) }.to_string_lossy()
++    }
++
++    #[test]
++    fn test_mesh_policy_ffi_conversion() {
++        let mut mesh = MeshPolicy::with_defaults(Some(MeshInterface {
++            name: String::new(),
++            luid: 0x0006_0000_0100_0000,
++        }));
++        mesh.tailnet_dns_servers = vec!["100.100.100.100".parse().unwrap()];
++
++        let container = WinFwMeshPolicyContainer::new(&mesh);
++        let ffi = container.as_ffi();
++        assert_eq!(ffi.interface_luid, 0x0006_0000_0100_0000);
++        assert_eq!(ffi.num_tailnet_networks, 2);
++        assert_eq!(ffi.num_tailnet_dns_servers, 1);
++
++        // SAFETY: The container owns `num_tailnet_networks` elements.
++        let networks =
++            unsafe { std::slice::from_raw_parts(ffi.tailnet_networks, ffi.num_tailnet_networks) };
++        assert_eq!(read_wide(networks[0].address), "100.64.0.0");
++        assert_eq!(networks[0].prefix_length, 10);
++        assert_eq!(read_wide(networks[1].address), "fd7a:115c:a1e0::");
++        assert_eq!(networks[1].prefix_length, 48);
++
++        // SAFETY: The container owns `num_tailnet_dns_servers` elements.
++        let servers = unsafe {
++            std::slice::from_raw_parts(ffi.tailnet_dns_servers, ffi.num_tailnet_dns_servers)
++        };
++        assert_eq!(read_wide(servers[0]), "100.100.100.100");
++    }
++
++    /// Without an interface identity, the LUID is zero and WinFw installs no permits.
++    #[test]
++    fn test_mesh_policy_without_interface() {
++        let container = WinFwMeshPolicyContainer::new(&MeshPolicy::with_defaults(None));
++        assert_eq!(container.as_ffi().interface_luid, 0);
++    }
++}
++
+ impl WinFwPolicyStatus {
+     pub fn into_result(self) -> Result<(), super::FirewallPolicyError> {
+         match self {
+diff --git a/talpid-core/src/firewall/windows/winfw/sys.rs b/talpid-core/src/firewall/windows/winfw/sys.rs
+index 3a0bdf06c4..793ed929a2 100644
+--- a/talpid-core/src/firewall/windows/winfw/sys.rs
++++ b/talpid-core/src/firewall/windows/winfw/sys.rs
+@@ -104,6 +104,24 @@ pub enum WinFwAllowedTunnelTrafficType {
+     Two,
+ }
+ 
++/// Burrow: an IP network passed to `WinFw_SetMeshPolicy`.
++#[repr(C)]
++pub struct WinFwIpNetwork {
++    pub address: *const libc::wchar_t,
++    pub prefix_length: u8,
++}
++
++/// Burrow: argument of `WinFw_SetMeshPolicy`.
++#[repr(C)]
++pub struct WinFwMeshPolicy {
++    /// LUID of the mesh interface, or 0 if it is not known.
++    pub interface_luid: u64,
++    pub tailnet_networks: *const WinFwIpNetwork,
++    pub num_tailnet_networks: usize,
++    pub tailnet_dns_servers: *const *const libc::wchar_t,
++    pub num_tailnet_dns_servers: usize,
++}
++
+ ffi_error!(InitializationResult, Error::Initialization);
+ ffi_error!(DeinitializationResult, Error::Deinitialization);
+ 
+@@ -163,6 +181,11 @@ unsafe extern "system" {
+ 
+     #[link_name = "WinFw_Reset"]
+     pub fn WinFw_Reset() -> WinFwPolicyStatus;
++
++    /// Burrow: set or (with a null pointer) clear the mesh integration policy. It is combined
++    /// with every subsequently applied policy, but does not reapply the active one.
++    #[link_name = "WinFw_SetMeshPolicy"]
++    pub fn WinFw_SetMeshPolicy(meshPolicy: *const WinFwMeshPolicy) -> WinFwPolicyStatus;
+ }
+ 
+ pub type LogSink = extern "system" fn(level: log::Level, msg: *const c_char, context: *mut c_void);
+diff --git a/windows/winfw/src/winfw/fwcontext.cpp b/windows/winfw/src/winfw/fwcontext.cpp
+index 69a79537cd..0ef8d972c7 100644
+--- a/windows/winfw/src/winfw/fwcontext.cpp
++++ b/windows/winfw/src/winfw/fwcontext.cpp
+@@ -19,6 +19,8 @@
+ #include "rules/dns/permittunnel.h"
+ #include "rules/dns/permitnontunnel.h"
+ #include "rules/multi/permitendpoint.h"
++#include "rules/mesh/blocktailnetleaks.h"
++#include "rules/mesh/permittailnet.h"
+ #include <libwfp/transaction.h>
+ #include <libwfp/filterengine.h>
+ #include <libcommon/error.h>
+@@ -214,6 +216,8 @@ bool FwContext::applyPolicyConnecting
+ 		AppendAllowedEndpointRules(ruleset, allowedEndpoint.value());
+ 	}
+ 
++	appendMeshRules(ruleset, false);
++
+ 	if (tunnelInterfaceAlias.has_value())
+ 	{
+ 		switch (allowedTunnelTraffic.type)
+@@ -348,6 +352,8 @@ bool FwContext::applyPolicyConnected
+ 		exitEndpointIp
+ 	));
+ 
++	appendMeshRules(ruleset, true);
++
+ 	const auto status = applyRuleset(ruleset);
+ 
+ 	if (status)
+@@ -402,9 +408,41 @@ FwContext::Ruleset FwContext::composePolicyBlocked(const WinFwSettings &settings
+ 		AppendAllowedEndpointRules(ruleset, allowedEndpoint.value());
+ 	}
+ 
++	appendMeshRules(ruleset, false);
++
+ 	return ruleset;
+ }
+ 
++void FwContext::setMeshPolicy(const std::optional<MeshPolicy> &meshPolicy)
++{
++	m_meshPolicy = meshPolicy;
++}
++
++void FwContext::appendMeshRules(Ruleset &ruleset, bool connected) const
++{
++	if (false == m_meshPolicy.has_value())
++	{
++		return;
++	}
++
++	const auto &mesh = m_meshPolicy.value();
++	const bool permit = connected && 0 != mesh.interfaceLuid;
++
++	ruleset.emplace_back(std::make_unique<mesh::BlockTailnetLeaks>(
++		mesh.tailnetNetworks,
++		permit ? std::make_optional(mesh.interfaceLuid) : std::nullopt
++	));
++
++	if (permit)
++	{
++		ruleset.emplace_back(std::make_unique<mesh::PermitTailnet>(
++			mesh.interfaceLuid,
++			mesh.tailnetNetworks,
++			mesh.tailnetDnsServers
++		));
++	}
++}
++
+ bool FwContext::applyBaseConfiguration()
+ {
+ 	return m_sessionController->executeTransaction([this](SessionController &controller, wfp::FilterEngine &engine)
+diff --git a/windows/winfw/src/winfw/fwcontext.h b/windows/winfw/src/winfw/fwcontext.h
+index c8f3c2b4e5..4b7d1b3321 100644
+--- a/windows/winfw/src/winfw/fwcontext.h
++++ b/windows/winfw/src/winfw/fwcontext.h
+@@ -4,6 +4,7 @@
+ #include "sessioncontroller.h"
+ #include "rules/ifirewallrule.h"
+ #include "libwfp/ipaddress.h"
++#include "libwfp/ipnetwork.h"
+ #include <cstdint>
+ #include <memory>
+ #include <vector>
+@@ -53,6 +54,19 @@ public:
+ 
+ 	bool reset();
+ 
++	//
++	// Burrow: mesh (tailnet) integration, combined with every applied policy.
++	//
++	struct MeshPolicy
++	{
++		// 0 if not known. Permits require a non-zero LUID.
++		uint64_t interfaceLuid;
++		std::vector<wfp::IpNetwork> tailnetNetworks;
++		std::vector<wfp::IpAddress> tailnetDnsServers;
++	};
++
++	void setMeshPolicy(const std::optional<MeshPolicy> &meshPolicy);
++
+ 	enum class Policy
+ 	{
+ 		Connecting,
+@@ -72,6 +86,8 @@ private:
+ 
+ 	Ruleset composePolicyBlocked(const WinFwSettings &settings, const std::optional<WinFwAllowedEndpoint> &allowedEndpoint);
+ 
++	void appendMeshRules(Ruleset &ruleset, bool connected) const;
++
+ 	bool applyBaseConfiguration();
+ 	bool applyBlockedBaseConfiguration(const WinFwSettings &settings, const std::optional<WinFwAllowedEndpoint> &allowedEndpoint, uint32_t &checkpoint);
+ 	bool applyCommonBaseConfiguration(SessionController &controller, wfp::FilterEngine &engine);
+@@ -83,4 +99,6 @@ private:
+ 
+ 	uint32_t m_baseline;
+ 	Policy m_activePolicy;
++
++	std::optional<MeshPolicy> m_meshPolicy;
+ };
+diff --git a/windows/winfw/src/winfw/mullvadguids.cpp b/windows/winfw/src/winfw/mullvadguids.cpp
+index a0214162a3..47e28856e6 100644
+--- a/windows/winfw/src/winfw/mullvadguids.cpp
++++ b/windows/winfw/src/winfw/mullvadguids.cpp
+@@ -872,3 +872,144 @@ const GUID &MullvadGuids::Filter_Dns_PermitLoopback_Outbound_Ipv6()
+ 
+ 	return g;
+ }
++
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv4()
++{
++	static const GUID g =
++	{
++		0x424dbd0e,
++		0x8cb8,
++		0x4d87,
++		{ 0xb2, 0x15, 0x92, 0xc4, 0x26, 0xf9, 0xae, 0x45 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv4()
++{
++	static const GUID g =
++	{
++		0x1287aab0,
++		0x0859,
++		0x4eee,
++		{ 0x9c, 0x0d, 0x86, 0x71, 0x68, 0xef, 0xd5, 0xb3 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv6()
++{
++	static const GUID g =
++	{
++		0x11ac3c62,
++		0xc888,
++		0x4b08,
++		{ 0x9f, 0xfa, 0x9f, 0x4c, 0x51, 0x7b, 0xc2, 0xbf }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv6()
++{
++	static const GUID g =
++	{
++		0x10401ae7,
++		0x450b,
++		0x4402,
++		{ 0xb0, 0xf6, 0xd0, 0x75, 0x59, 0xbe, 0xaa, 0x31 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnet_Outbound_Ipv4()
++{
++	static const GUID g =
++	{
++		0xa1635eb6,
++		0xfe8f,
++		0x4fce,
++		{ 0xbd, 0x44, 0x1b, 0x63, 0x81, 0x71, 0x38, 0x12 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnet_Inbound_Ipv4()
++{
++	static const GUID g =
++	{
++		0x2b8a3283,
++		0xc760,
++		0x46e6,
++		{ 0xb6, 0x04, 0x3f, 0x29, 0xe5, 0x29, 0x18, 0xc2 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnet_Outbound_Ipv6()
++{
++	static const GUID g =
++	{
++		0xe8985a0a,
++		0x4815,
++		0x49a1,
++		{ 0xae, 0xeb, 0x4c, 0xb4, 0x02, 0xef, 0x5a, 0xa3 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnet_Inbound_Ipv6()
++{
++	static const GUID g =
++	{
++		0x6bce8c5c,
++		0xdb66,
++		0x4532,
++		{ 0x88, 0x5c, 0x92, 0xd8, 0xa0, 0x73, 0x37, 0x63 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnetDns_Outbound_Ipv4()
++{
++	static const GUID g =
++	{
++		0xec71a57f,
++		0xe3c5,
++		0x4c31,
++		{ 0x83, 0x3c, 0xe5, 0x7b, 0x11, 0xc1, 0x2a, 0x39 }
++	};
++
++	return g;
++}
++
++//static
++const GUID &MullvadGuids::Filter_Mesh_PermitTailnetDns_Outbound_Ipv6()
++{
++	static const GUID g =
++	{
++		0xcb3207f0,
++		0xe66b,
++		0x4136,
++		{ 0x9a, 0xf6, 0x95, 0x9e, 0x28, 0x77, 0x54, 0x62 }
++	};
++
++	return g;
++}
+diff --git a/windows/winfw/src/winfw/mullvadguids.h b/windows/winfw/src/winfw/mullvadguids.h
+index a086155a77..ead1e97b24 100644
+--- a/windows/winfw/src/winfw/mullvadguids.h
++++ b/windows/winfw/src/winfw/mullvadguids.h
+@@ -80,6 +80,21 @@ public:
+ 	static const GUID &Filter_Dns_PermitLoopback_Outbound_Ipv4();
+ 	static const GUID &Filter_Dns_PermitLoopback_Outbound_Ipv6();
+ 
++	//
++	// Burrow: mesh (tailnet) integration
++	//
++
++	static const GUID &Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv4();
++	static const GUID &Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv4();
++	static const GUID &Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv6();
++	static const GUID &Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv6();
++	static const GUID &Filter_Mesh_PermitTailnet_Outbound_Ipv4();
++	static const GUID &Filter_Mesh_PermitTailnet_Inbound_Ipv4();
++	static const GUID &Filter_Mesh_PermitTailnet_Outbound_Ipv6();
++	static const GUID &Filter_Mesh_PermitTailnet_Inbound_Ipv6();
++	static const GUID &Filter_Mesh_PermitTailnetDns_Outbound_Ipv4();
++	static const GUID &Filter_Mesh_PermitTailnetDns_Outbound_Ipv6();
++
+ 	//
+ 	// Persistent and boot-time filters
+ 	//
+diff --git a/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.cpp b/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.cpp
+new file mode 100644
+index 0000000000..3c528be46c
+--- /dev/null
++++ b/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.cpp
+@@ -0,0 +1,129 @@
++#include "stdafx.h"
++#include "blocktailnetleaks.h"
++#include <winfw/mullvadguids.h>
++#include <libwfp/filterbuilder.h>
++#include <libwfp/conditionbuilder.h>
++#include <libwfp/conditions/comparison.h>
++#include <libwfp/conditions/conditionip.h>
++#include <libwfp/conditions/conditioninterface.h>
++#include <libwfp/conditions/conditionloopback.h>
++
++using namespace wfp::conditions;
++
++namespace rules::mesh
++{
++
++namespace
++{
++
++//
++// Above every regular permit (Medium), below the exit-IP filters (Max), which never match
++// tailnet addresses.
++//
++constexpr auto GUARD_WEIGHT = wfp::FilterBuilder::WeightClass::Class12;
++
++} // anonymous namespace
++
++BlockTailnetLeaks::BlockTailnetLeaks(
++	const std::vector<wfp::IpNetwork> &tailnetNetworks,
++	const std::optional<uint64_t> &exceptInterfaceLuid
++)
++	: m_exceptInterfaceLuid(exceptInterfaceLuid)
++{
++	for (const auto &network : tailnetNetworks)
++	{
++		if (wfp::IpNetwork::Type::Ipv4 == network.type())
++		{
++			m_networksIpv4.push_back(network);
++		}
++		else
++		{
++			m_networksIpv6.push_back(network);
++		}
++	}
++}
++
++bool BlockTailnetLeaks::apply(IObjectInstaller &objectInstaller)
++{
++	struct Filter
++	{
++		const GUID &key;
++		const wchar_t *name;
++		const GUID &layer;
++		const std::vector<wfp::IpNetwork> &networks;
++	};
++
++	const Filter filters[] =
++	{
++		{
++			MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv4(),
++			L"Block outbound tailnet traffic outside the mesh interface (IPv4)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V4,
++			m_networksIpv4
++		},
++		{
++			MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv4(),
++			L"Block inbound tailnet traffic outside the mesh interface (IPv4)",
++			FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
++			m_networksIpv4
++		},
++		{
++			MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Outbound_Ipv6(),
++			L"Block outbound tailnet traffic outside the mesh interface (IPv6)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V6,
++			m_networksIpv6
++		},
++		{
++			MullvadGuids::Filter_Mesh_BlockTailnetLeaks_Inbound_Ipv6(),
++			L"Block inbound tailnet traffic outside the mesh interface (IPv6)",
++			FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
++			m_networksIpv6
++		},
++	};
++
++	for (const auto &filter : filters)
++	{
++		if (filter.networks.empty())
++		{
++			continue;
++		}
++
++		wfp::FilterBuilder filterBuilder;
++
++		filterBuilder
++			.key(filter.key)
++			.name(filter.name)
++			.description(L"This filter is part of a rule that keeps tailnet traffic on the mesh interface")
++			.provider(MullvadGuids::Provider())
++			.layer(filter.layer)
++			.sublayer(MullvadGuids::SublayerBaseline())
++			.weight(GUARD_WEIGHT)
++			.block();
++
++		wfp::ConditionBuilder conditionBuilder(filter.layer);
++
++		// Conditions on the same field are OR'ed, all other conditions are AND'ed.
++		for (const auto &network : filter.networks)
++		{
++			conditionBuilder.add_condition(ConditionIp::Remote(network));
++		}
++
++		conditionBuilder.add_condition(std::make_unique<ConditionLoopback>(
++			ConditionLoopback::Type::LoopbackTraffic, CompareNeq()));
++
++		if (m_exceptInterfaceLuid.has_value())
++		{
++			conditionBuilder.add_condition(ConditionInterface::Luid(
++				m_exceptInterfaceLuid.value(), CompareNeq()));
++		}
++
++		if (false == objectInstaller.addFilter(filterBuilder, conditionBuilder))
++		{
++			return false;
++		}
++	}
++
++	return true;
++}
++
++}
+diff --git a/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.h b/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.h
+new file mode 100644
+index 0000000000..fc67872a26
+--- /dev/null
++++ b/windows/winfw/src/winfw/rules/mesh/blocktailnetleaks.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <winfw/rules/ifirewallrule.h>
++#include <libwfp/ipnetwork.h>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace rules::mesh
++{
++
++//
++// Burrow: blocks all non-loopback traffic to and from the tailnet ranges, on every interface
++// except the mesh interface (on every interface if no mesh interface is permitted).
++//
++// Installed in the baseline sublayer with a weight above every regular permit (LAN, DNS, relay,
++// tunnel), so plaintext tailnet traffic can never leave through the physical interface, the
++// LAN permits (the tailnet IPv6 range is inside fc00::/7) or the VPN tunnel.
++//
++class BlockTailnetLeaks : public IFirewallRule
++{
++public:
++
++	BlockTailnetLeaks(
++		const std::vector<wfp::IpNetwork> &tailnetNetworks,
++		const std::optional<uint64_t> &exceptInterfaceLuid
++	);
++
++	bool apply(IObjectInstaller &objectInstaller) override;
++
++private:
++
++	std::vector<wfp::IpNetwork> m_networksIpv4;
++	std::vector<wfp::IpNetwork> m_networksIpv6;
++	std::optional<uint64_t> m_exceptInterfaceLuid;
++};
++
++}
+diff --git a/windows/winfw/src/winfw/rules/mesh/permittailnet.cpp b/windows/winfw/src/winfw/rules/mesh/permittailnet.cpp
+new file mode 100644
+index 0000000000..edadbbb941
+--- /dev/null
++++ b/windows/winfw/src/winfw/rules/mesh/permittailnet.cpp
+@@ -0,0 +1,190 @@
++#include "stdafx.h"
++#include "permittailnet.h"
++#include <winfw/mullvadguids.h>
++#include <winfw/rules/ports.h>
++#include <winfw/rules/shared.h>
++#include <libwfp/filterbuilder.h>
++#include <libwfp/conditionbuilder.h>
++#include <libwfp/conditions/conditionip.h>
++#include <libwfp/conditions/conditioninterface.h>
++#include <libwfp/conditions/conditionport.h>
++#include <libcommon/error.h>
++
++using namespace wfp::conditions;
++
++namespace rules::mesh
++{
++
++PermitTailnet::PermitTailnet(
++	uint64_t interfaceLuid,
++	const std::vector<wfp::IpNetwork> &tailnetNetworks,
++	const std::vector<wfp::IpAddress> &tailnetDnsServers
++)
++	: m_interfaceLuid(interfaceLuid)
++{
++	if (0 == m_interfaceLuid)
++	{
++		THROW_ERROR("Invalid argument: mesh interface LUID");
++	}
++
++	for (const auto &network : tailnetNetworks)
++	{
++		if (wfp::IpNetwork::Type::Ipv4 == network.type())
++		{
++			m_networksIpv4.push_back(network);
++		}
++		else
++		{
++			m_networksIpv6.push_back(network);
++		}
++	}
++
++	SplitAddresses(tailnetDnsServers, m_dnsServersIpv4, m_dnsServersIpv6);
++}
++
++bool PermitTailnet::apply(IObjectInstaller &objectInstaller)
++{
++	return applyBaseline(objectInstaller) && applyDns(objectInstaller);
++}
++
++bool PermitTailnet::applyBaseline(IObjectInstaller &objectInstaller) const
++{
++	struct Filter
++	{
++		const GUID &key;
++		const wchar_t *name;
++		const GUID &layer;
++		const std::vector<wfp::IpNetwork> &networks;
++	};
++
++	const Filter filters[] =
++	{
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnet_Outbound_Ipv4(),
++			L"Permit outbound tailnet connections on the mesh interface (IPv4)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V4,
++			m_networksIpv4
++		},
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnet_Inbound_Ipv4(),
++			L"Permit inbound tailnet connections on the mesh interface (IPv4)",
++			FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
++			m_networksIpv4
++		},
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnet_Outbound_Ipv6(),
++			L"Permit outbound tailnet connections on the mesh interface (IPv6)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V6,
++			m_networksIpv6
++		},
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnet_Inbound_Ipv6(),
++			L"Permit inbound tailnet connections on the mesh interface (IPv6)",
++			FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
++			m_networksIpv6
++		},
++	};
++
++	for (const auto &filter : filters)
++	{
++		if (filter.networks.empty())
++		{
++			continue;
++		}
++
++		wfp::FilterBuilder filterBuilder;
++
++		filterBuilder
++			.key(filter.key)
++			.name(filter.name)
++			.description(L"This filter is part of a rule that permits tailnet traffic on the mesh interface")
++			.provider(MullvadGuids::Provider())
++			.layer(filter.layer)
++			.sublayer(MullvadGuids::SublayerBaseline())
++			.weight(wfp::FilterBuilder::WeightClass::Medium)
++			.permit();
++
++		wfp::ConditionBuilder conditionBuilder(filter.layer);
++
++		conditionBuilder.add_condition(ConditionInterface::Luid(m_interfaceLuid));
++
++		// Conditions on the same field are OR'ed, all other conditions are AND'ed.
++		for (const auto &network : filter.networks)
++		{
++			conditionBuilder.add_condition(ConditionIp::Remote(network));
++		}
++
++		if (false == objectInstaller.addFilter(filterBuilder, conditionBuilder))
++		{
++			return false;
++		}
++	}
++
++	return true;
++}
++
++bool PermitTailnet::applyDns(IObjectInstaller &objectInstaller) const
++{
++	struct Filter
++	{
++		const GUID &key;
++		const wchar_t *name;
++		const GUID &layer;
++		const std::vector<wfp::IpAddress> &servers;
++	};
++
++	const Filter filters[] =
++	{
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnetDns_Outbound_Ipv4(),
++			L"Permit DNS to tailnet resolvers on the mesh interface (IPv4)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V4,
++			m_dnsServersIpv4
++		},
++		{
++			MullvadGuids::Filter_Mesh_PermitTailnetDns_Outbound_Ipv6(),
++			L"Permit DNS to tailnet resolvers on the mesh interface (IPv6)",
++			FWPM_LAYER_ALE_AUTH_CONNECT_V6,
++			m_dnsServersIpv6
++		},
++	};
++
++	for (const auto &filter : filters)
++	{
++		if (filter.servers.empty())
++		{
++			continue;
++		}
++
++		wfp::FilterBuilder filterBuilder;
++
++		filterBuilder
++			.key(filter.key)
++			.name(filter.name)
++			.description(L"This filter is part of a rule that permits DNS to tailnet resolvers")
++			.provider(MullvadGuids::Provider())
++			.layer(filter.layer)
++			.sublayer(MullvadGuids::SublayerDns())
++			.weight(wfp::FilterBuilder::WeightClass::Medium)
++			.permit();
++
++		wfp::ConditionBuilder conditionBuilder(filter.layer);
++
++		conditionBuilder.add_condition(ConditionInterface::Luid(m_interfaceLuid));
++		conditionBuilder.add_condition(ConditionPort::Remote(DNS_SERVER_PORT));
++
++		for (const auto &server : filter.servers)
++		{
++			conditionBuilder.add_condition(ConditionIp::Remote(server));
++		}
++
++		if (false == objectInstaller.addFilter(filterBuilder, conditionBuilder))
++		{
++			return false;
++		}
++	}
++
++	return true;
++}
++
++}
+diff --git a/windows/winfw/src/winfw/rules/mesh/permittailnet.h b/windows/winfw/src/winfw/rules/mesh/permittailnet.h
+new file mode 100644
+index 0000000000..8876077f55
+--- /dev/null
++++ b/windows/winfw/src/winfw/rules/mesh/permittailnet.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <winfw/rules/ifirewallrule.h>
++#include <libwfp/ipaddress.h>
++#include <libwfp/ipnetwork.h>
++#include <cstdint>
++#include <vector>
++
++namespace rules::mesh
++{
++
++//
++// Burrow: permits tailnet traffic on the mesh interface, identified by its LUID.
++//
++// - Baseline sublayer: outbound connections to, and inbound connections from, the tailnet
++//   ranges on the mesh interface.
++// - DNS sublayer: DNS to the listed tailnet resolvers on the mesh interface. DNS to any other
++//   address remains blocked by the DNS sublayer.
++//
++// Only part of the connected policy.
++//
++class PermitTailnet : public IFirewallRule
++{
++public:
++
++	PermitTailnet(
++		uint64_t interfaceLuid,
++		const std::vector<wfp::IpNetwork> &tailnetNetworks,
++		const std::vector<wfp::IpAddress> &tailnetDnsServers
++	);
++
++	bool apply(IObjectInstaller &objectInstaller) override;
++
++private:
++
++	bool applyBaseline(IObjectInstaller &objectInstaller) const;
++	bool applyDns(IObjectInstaller &objectInstaller) const;
++
++	uint64_t m_interfaceLuid;
++
++	std::vector<wfp::IpNetwork> m_networksIpv4;
++	std::vector<wfp::IpNetwork> m_networksIpv6;
++
++	std::vector<wfp::IpAddress> m_dnsServersIpv4;
++	std::vector<wfp::IpAddress> m_dnsServersIpv6;
++};
++
++}
+diff --git a/windows/winfw/src/winfw/winfw.cpp b/windows/winfw/src/winfw/winfw.cpp
+index 6d79bf8356..3d2d60061b 100644
+--- a/windows/winfw/src/winfw/winfw.cpp
++++ b/windows/winfw/src/winfw/winfw.cpp
+@@ -607,6 +607,88 @@ WinFw_ApplyPolicyBlocked(
+ 	}
+ }
+ 
++WINFW_LINKAGE
++WINFW_POLICY_STATUS
++WINFW_API
++WinFw_SetMeshPolicy(
++	const WinFwMeshPolicy *meshPolicy
++)
++{
++	if (nullptr == g_fwContext)
++	{
++		return WINFW_POLICY_STATUS_GENERAL_FAILURE;
++	}
++
++	try
++	{
++		if (nullptr == meshPolicy)
++		{
++			g_fwContext->setMeshPolicy(std::nullopt);
++			return WINFW_POLICY_STATUS_SUCCESS;
++		}
++
++		if (0 == meshPolicy->numTailnetNetworks || nullptr == meshPolicy->tailnetNetworks)
++		{
++			THROW_ERROR("Invalid argument: tailnetNetworks");
++		}
++
++		if (0 != meshPolicy->numTailnetDnsServers && nullptr == meshPolicy->tailnetDnsServers)
++		{
++			THROW_ERROR("Invalid argument: tailnetDnsServers");
++		}
++
++		FwContext::MeshPolicy converted;
++		converted.interfaceLuid = meshPolicy->interfaceLuid;
++
++		for (size_t i = 0; i < meshPolicy->numTailnetNetworks; ++i)
++		{
++			const auto &network = meshPolicy->tailnetNetworks[i];
++
++			if (nullptr == network.address)
++			{
++				THROW_ERROR("Invalid argument: tailnet network address");
++			}
++
++			const auto address = wfp::IpAddress(network.address);
++			const auto maxPrefix = (wfp::IpAddress::Ipv4 == address.type() ? 32 : 128);
++
++			if (network.prefixLength > maxPrefix)
++			{
++				THROW_ERROR("Invalid argument: tailnet network prefix length");
++			}
++
++			converted.tailnetNetworks.emplace_back(address, network.prefixLength);
++		}
++
++		for (size_t i = 0; i < meshPolicy->numTailnetDnsServers; ++i)
++		{
++			if (nullptr == meshPolicy->tailnetDnsServers[i])
++			{
++				THROW_ERROR("Invalid argument: tailnet DNS server");
++			}
++
++			converted.tailnetDnsServers.emplace_back(meshPolicy->tailnetDnsServers[i]);
++		}
++
++		g_fwContext->setMeshPolicy(std::make_optional(std::move(converted)));
++
++		return WINFW_POLICY_STATUS_SUCCESS;
++	}
++	catch (std::exception &err)
++	{
++		if (nullptr != g_logSink)
++		{
++			g_logSink(MULLVAD_LOG_LEVEL_ERROR, err.what(), g_logSinkContext);
++		}
++
++		return WINFW_POLICY_STATUS_GENERAL_FAILURE;
++	}
++	catch (...)
++	{
++		return WINFW_POLICY_STATUS_GENERAL_FAILURE;
++	}
++}
++
+ WINFW_LINKAGE
+ WINFW_POLICY_STATUS
+ WINFW_API
+diff --git a/windows/winfw/src/winfw/winfw.def b/windows/winfw/src/winfw/winfw.def
+index 20d59bb4c8..b8be5df30b 100644
+--- a/windows/winfw/src/winfw/winfw.def
++++ b/windows/winfw/src/winfw/winfw.def
+@@ -8,3 +8,4 @@ WinFw_ApplyPolicyConnecting
+ WinFw_ApplyPolicyConnected
+ WinFw_ApplyPolicyBlocked
+ WinFw_Reset
++WinFw_SetMeshPolicy
+diff --git a/windows/winfw/src/winfw/winfw.h b/windows/winfw/src/winfw/winfw.h
+index f4cd3b4bca..f05d0645d6 100644
+--- a/windows/winfw/src/winfw/winfw.h
++++ b/windows/winfw/src/winfw/winfw.h
+@@ -71,6 +71,33 @@ typedef struct tag_WinFwAllowedTunnelTraffic
+ }
+ WinFwAllowedTunnelTraffic;
+ 
++//
++// Burrow: mesh (tailnet) integration.
++//
++
++typedef struct tag_WinFwIpNetwork
++{
++	const wchar_t *address;
++	uint8_t prefixLength;
++}
++WinFwIpNetwork;
++
++typedef struct tag_WinFwMeshPolicy
++{
++	// LUID of the mesh interface, or 0 if it is not known (yet).
++	// Permits are only installed for a non-zero LUID.
++	uint64_t interfaceLuid;
++
++	// Tailnet address ranges. Blocked on every other interface in every policy.
++	const WinFwIpNetwork *tailnetNetworks;
++	size_t numTailnetNetworks;
++
++	// Tailnet resolvers that DNS may be sent to over the mesh interface.
++	const wchar_t * const *tailnetDnsServers;
++	size_t numTailnetDnsServers;
++}
++WinFwMeshPolicy;
++
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+ // Functions
+@@ -221,6 +248,27 @@ WinFw_ApplyPolicyConnected(
+ 	size_t numNonTunnelDnsServers
+ );
+ 
++//
++// SetMeshPolicy:
++//
++// Burrow: set (or clear, by passing nullptr) the mesh integration policy. It is combined with
++// every subsequently applied policy:
++//
++// - All policies block non-loopback traffic to and from the tailnet ranges on every interface
++//   except the mesh interface, and on every interface outside the connected policy.
++// - The connected policy permits tailnet traffic, and DNS to the listed tailnet resolvers, on
++//   the mesh interface identified by `interfaceLuid`.
++//
++// The active policy is NOT reapplied by this function. The caller must apply a policy afterwards.
++//
++extern "C"
++WINFW_LINKAGE
++WINFW_POLICY_STATUS
++WINFW_API
++WinFw_SetMeshPolicy(
++	const WinFwMeshPolicy *meshPolicy
++);
++
+ //
+ // ApplyPolicyBlocked:
+ //
+diff --git a/windows/winfw/src/winfw/winfw.vcxproj b/windows/winfw/src/winfw/winfw.vcxproj
+index c5031efb49..6f38d99016 100644
+--- a/windows/winfw/src/winfw/winfw.vcxproj
++++ b/windows/winfw/src/winfw/winfw.vcxproj
+@@ -45,6 +45,8 @@
+     <ClCompile Include="rules\dns\permitloopback.cpp" />
+     <ClCompile Include="rules\dns\permitnontunnel.cpp" />
+     <ClCompile Include="rules\dns\permittunnel.cpp" />
++    <ClCompile Include="rules\mesh\blocktailnetleaks.cpp" />
++    <ClCompile Include="rules\mesh\permittailnet.cpp" />
+     <ClCompile Include="rules\multi\permitendpoint.cpp" />
+     <ClCompile Include="rules\persistent\blockall.cpp" />
+     <ClCompile Include="rules\shared.cpp" />
+@@ -81,6 +83,8 @@
+     <ClInclude Include="rules\dns\permitloopback.h" />
+     <ClInclude Include="rules\dns\permitnontunnel.h" />
+     <ClInclude Include="rules\dns\permittunnel.h" />
++    <ClInclude Include="rules\mesh\blocktailnetleaks.h" />
++    <ClInclude Include="rules\mesh\permittailnet.h" />
+     <ClInclude Include="rules\multi\permitendpoint.h" />
+     <ClInclude Include="rules\persistent\blockall.h" />
+     <ClInclude Include="rules\ports.h" />
+diff --git a/windows/winfw/src/winfw/winfw.vcxproj.filters b/windows/winfw/src/winfw/winfw.vcxproj.filters
+index 89805fb4c8..7cb27b773f 100644
+--- a/windows/winfw/src/winfw/winfw.vcxproj.filters
++++ b/windows/winfw/src/winfw/winfw.vcxproj.filters
+@@ -55,6 +55,12 @@
+     <ClCompile Include="rules\persistent\blockall.cpp">
+       <Filter>rules\persistent</Filter>
+     </ClCompile>
++    <ClCompile Include="rules\mesh\blocktailnetleaks.cpp">
++      <Filter>rules\mesh</Filter>
++    </ClCompile>
++    <ClCompile Include="rules\mesh\permittailnet.cpp">
++      <Filter>rules\mesh</Filter>
++    </ClCompile>
+     <ClCompile Include="rules\multi\permitendpoint.cpp">
+       <Filter>rules\multi</Filter>
+     </ClCompile>
+@@ -126,6 +132,12 @@
+     <ClInclude Include="rules\persistent\blockall.h">
+       <Filter>rules\persistent</Filter>
+     </ClInclude>
++    <ClInclude Include="rules\mesh\blocktailnetleaks.h">
++      <Filter>rules\mesh</Filter>
++    </ClInclude>
++    <ClInclude Include="rules\mesh\permittailnet.h">
++      <Filter>rules\mesh</Filter>
++    </ClInclude>
+     <ClInclude Include="rules\multi\permitendpoint.h">
+       <Filter>rules\multi</Filter>
+     </ClInclude>
+@@ -143,6 +155,9 @@
+     <Filter Include="rules\dns">
+       <UniqueIdentifier>{9b35e8a4-84be-4ac3-9b6f-eb21cc02e065}</UniqueIdentifier>
+     </Filter>
++    <Filter Include="rules\mesh">
++      <UniqueIdentifier>{7b0e6d0c-4f3e-4c39-9a51-2f6a8c1d5e42}</UniqueIdentifier>
++    </Filter>
+     <Filter Include="rules\multi">
+       <UniqueIdentifier>{005cce7c-ed9d-4675-8e4f-759c9682b77e}</UniqueIdentifier>
+     </Filter>

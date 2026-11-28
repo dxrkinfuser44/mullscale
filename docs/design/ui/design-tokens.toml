@@ -1,0 +1,217 @@
+# Burrow UI Design Tokens
+# Derived from the three Figma Riffs:
+#   - Onboarding: 2cdb877f-48db-4fb1-9364-c13238007b14 (Obsidian void, central medallion, 6-pair neon signal traces)
+#   - Background: 3b13930e-4e0b-478c-bc72-24f48b3c2542 (Monochrome ordered-dither ambient texture)
+#   - Object Assets: 764da6db-4055-4865-9b2d-a7d7285dcd75 (Editorial serif + mono metadata + brushed-chrome 3D objects)
+#
+# Target framework: GPUI (Rust) + gpui-component.
+# Accessibility floor: WCAG 2.1 AA (>= 4.5:1 normal text, >= 3.0:1 large text & UI borders).
+
+[meta]
+schema_version = "1.0.0"
+product = "Burrow"
+default_theme = "dark"
+wcag_target = "AA"
+
+[typography]
+# Editorial serif used strictly for Onboarding hero and empty-state display headings.
+# Never use display serif for dense tables, IPs, CIDRs, or security warnings.
+font_family_display = "Instrument Serif, Georgia, serif"
+font_family_sans = "Inter, Segoe UI, system-ui, sans-serif"
+font_family_mono = "JetBrains Mono, Cascadia Mono, Consolas, monospace"
+
+[typography.scale]
+display_xl = { size_px = 36, line_height_px = 42, weight = 400, letter_spacing_em = -0.02, family = "display" }
+heading_lg = { size_px = 22, line_height_px = 28, weight = 600, letter_spacing_em = -0.015, family = "sans" }
+heading_md = { size_px = 16, line_height_px = 22, weight = 600, letter_spacing_em = -0.01, family = "sans" }
+body_md    = { size_px = 14, line_height_px = 20, weight = 400, letter_spacing_em = 0.0, family = "sans" }
+body_sm    = { size_px = 12, line_height_px = 17, weight = 400, letter_spacing_em = 0.005, family = "sans" }
+label_mono = { size_px = 11, line_height_px = 16, weight = 500, letter_spacing_em = 0.08, family = "mono", transform = "uppercase" }
+code_mono  = { size_px = 12, line_height_px = 18, weight = 400, letter_spacing_em = 0.0, family = "mono" }
+
+[spacing]
+unit_px = 4
+xxs = 2
+xs  = 4
+sm  = 8
+md  = 12
+lg  = 16
+xl  = 24
+xxl = 32
+xxxl = 48
+
+[spacing.layout]
+window_min_width_px = 960
+window_min_height_px = 640
+sidebar_width_px = 220
+topbar_height_px = 48
+statusbar_height_px = 36
+card_padding_px = 16
+section_gap_px = 20
+row_gap_px = 10
+tray_width_px = 320
+
+[radii]
+none = 0
+xs   = 4
+sm   = 6
+md   = 10
+lg   = 14
+xl   = 20
+pill = 9999
+
+[motion]
+# Durations in milliseconds. Respect OS reduced-motion by collapsing all non-zero durations to 0.
+instant_ms = 0
+fast_ms    = 120
+normal_ms  = 200
+slow_ms    = 360
+trace_pulse_ms = 2400
+easing_standard = "cubic-bezier(0.2, 0.0, 0.0, 1.0)"
+easing_decelerate = "cubic-bezier(0.0, 0.0, 0.2, 1.0)"
+reduced_motion_fallback = "static"
+
+[texture]
+# Riff 2 ordered-dither ambient layer. Must remain low-contrast so foreground text stays >= WCAG AA.
+dither_tile_asset = "assets/ui/bg-dither-tile.png"
+dither_opacity_dark = 0.10
+dither_opacity_light = 0.04
+dither_interactive_dark = true
+dither_interactive_reduced_motion = false
+
+[metal_objects]
+# Riff 3 brushed-chrome sculptural accents (decorative/emblematic only; never sole status indicator).
+star  = "assets/ui/metal-star.svg"
+torus = "assets/ui/metal-torus.svg"
+pill  = "assets/ui/metal-pill.svg"
+seal  = "assets/ui/metal-seal.svg"
+chrome_highlight = "#FFFFFF"
+chrome_mid_light = "#C7CCD4"
+chrome_mid_dark  = "#6E747E"
+chrome_shadow    = "#262930"
+
+[signal_traces]
+# Riff 1 six-pair circuit-trace spectrum for Onboarding and active-tunnel visualizers.
+trace_dormant_dark  = "#1E2028"
+trace_dormant_light = "#D5DAE2"
+tip_red_orange = "#FF3B1F"
+tip_amber_gold = "#F2C94C"
+tip_coral      = "#F27059"
+tip_cyan_teal  = "#22E3E8"
+tip_cobalt     = "#1F51FF"
+tip_violet     = "#8F2EFF"
+
+[themes.dark]
+name = "Burrow Obsidian"
+appearance = "dark"
+
+[themes.dark.colors]
+bg_canvas   = "#050507"
+bg_surface  = "#0D0E12"
+bg_elevated = "#15171D"
+bg_subtle   = "#1C1F27"
+bg_overlay  = "#050507E6"
+
+text_primary   = "#F3F4F6"
+text_secondary = "#B4BAC5"
+text_muted     = "#8B93A1"
+text_inverse   = "#050507"
+
+border_subtle  = "#262932"
+border_default = "#353A47"
+border_strong  = "#586070"
+focus_ring     = "#22E3E8"
+
+accent_primary       = "#22E3E8"
+accent_primary_hover = "#5CECEF"
+accent_primary_fg    = "#041517"
+accent_secondary     = "#D4D8DF"
+accent_secondary_fg  = "#0D0E12"
+
+# Semantic Security States (Always paired with icon + text label)
+# Mode A / Verified Protected
+status_protected_bg     = "#0A2426"
+status_protected_border = "#197A7F"
+status_protected_fg     = "#4CEEF2"
+
+# Active Weaker Setting (Mode B, Mode C with direct underlay, Companion backend, or an SSID profile selecting one of these). Not used for Mode A, shielded Mode C or Mode D.
+status_weaker_bg     = "#2B1E06"
+status_weaker_border = "#B88418"
+status_weaker_fg     = "#F7C654"
+
+# Lockdown / Kill-switch / Fail-closed Blocked / Leak Detected
+status_lockdown_bg     = "#2D0C07"
+status_lockdown_border = "#C93B24"
+status_lockdown_fg     = "#FF8A75"
+status_lockdown_solid  = "#D9381E"
+status_lockdown_solid_fg = "#FFFFFF"
+
+# Informational / Tailnet / Mesh Sync
+status_info_bg     = "#111B38"
+status_info_border = "#3A5FCD"
+status_info_fg     = "#8AA8FF"
+
+# Neutral / Disconnected
+status_neutral_bg     = "#181A20"
+status_neutral_border = "#454B59"
+status_neutral_fg     = "#B4BAC5"
+
+[themes.dark.elevation]
+card_shadow  = "0 1px 2px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.04)"
+modal_shadow = "0 16px 48px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+tray_shadow  = "0 12px 32px rgba(0, 0, 0, 0.80)"
+
+[themes.light]
+name = "Burrow Studio Light"
+appearance = "light"
+
+[themes.light.colors]
+bg_canvas   = "#F5F6F8"
+bg_surface  = "#FFFFFF"
+bg_elevated = "#ECEEF2"
+bg_subtle   = "#E3E6EC"
+bg_overlay  = "#0B0D1266"
+
+text_primary   = "#0B0D12"
+text_secondary = "#3A404D"
+text_muted     = "#596171"
+text_inverse   = "#FFFFFF"
+
+border_subtle  = "#D5DAE2"
+border_default = "#B8C0CE"
+border_strong  = "#6E7789"
+focus_ring     = "#006B6F"
+
+accent_primary       = "#006B6F"
+accent_primary_hover = "#005559"
+accent_primary_fg    = "#FFFFFF"
+accent_secondary     = "#1E222B"
+accent_secondary_fg  = "#FFFFFF"
+
+# Semantic Security States (Always paired with icon + text label)
+status_protected_bg     = "#E0F7F7"
+status_protected_border = "#0D8A8F"
+status_protected_fg     = "#00595D"
+
+status_weaker_bg     = "#FEF3C7"
+status_weaker_border = "#B45309"
+status_weaker_fg     = "#78350F"
+
+status_lockdown_bg       = "#FEE2E2"
+status_lockdown_border   = "#B91C1C"
+status_lockdown_fg       = "#991B1B"
+status_lockdown_solid    = "#B91C1C"
+status_lockdown_solid_fg = "#FFFFFF"
+
+status_info_bg     = "#DBEAFE"
+status_info_border = "#1D4ED8"
+status_info_fg     = "#1E40AF"
+
+status_neutral_bg     = "#ECEEF2"
+status_neutral_border = "#6E7789"
+status_neutral_fg     = "#3A404D"
+
+[themes.light.elevation]
+card_shadow  = "0 1px 3px rgba(11, 13, 18, 0.08), 0 0 0 1px rgba(11, 13, 18, 0.04)"
+modal_shadow = "0 16px 40px rgba(11, 13, 18, 0.16)"
+tray_shadow  = "0 10px 28px rgba(11, 13, 18, 0.14)"

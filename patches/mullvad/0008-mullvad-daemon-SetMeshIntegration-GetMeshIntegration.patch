@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 10:46:12 +1100
+Subject: [PATCH 8/8] mullvad-daemon:
+ SetMeshIntegration/GetMeshIntegrationStatus RPCs and tunnel wiring
+
+Management interface: add SetMeshIntegration(MeshIntegrationSettings)
+and GetMeshIntegrationStatus() -> MeshIntegrationStatus {settings,
+enforced}. Field numbers 1-9 match burrow-service's mesh_ext.rs.
+
+Daemon: DaemonCommand::SetMeshIntegration normalizes (disabled ->
+default) and validates the setting, persists it, and sends
+TunnelCommand::SetMeshPolicy. It replies Ok only after the tunnel state
+machine reports success; `enforced` is true only when the current state
+installed the policy. Settings are normalize()d on load and the stored
+policy is passed to the state machine at startup.
+
+Tunnel state machine (Linux/Windows): SetMeshPolicy hands the policy to
+the firewall, replaces the mesh routing rules (Linux) and re-applies the
+current state's firewall policy. Any failure enters (or keeps) the
+blocking error state and returns an error. Disconnected without lockdown
+and disconnecting store the policy and report not enforced.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-daemon/src/lib.rs                     | 87 +++++++++++++++++++
+ mullvad-daemon/src/management_interface.rs    | 29 +++++++
+ mullvad-daemon/src/settings/mod.rs            | 11 ++-
+ .../proto/management_interface.proto          | 24 +++++
+ .../src/types/conversions/mesh.rs             | 63 ++++++++++++++
+ .../src/types/conversions/mod.rs              |  1 +
+ .../src/types/conversions/settings.rs         |  2 +
+ .../tunnel_state_machine/connected_state.rs   | 33 +++++++
+ .../tunnel_state_machine/connecting_state.rs  | 38 ++++++++
+ .../disconnected_state.rs                     | 40 +++++++++
+ .../disconnecting_state.rs                    | 17 ++++
+ .../src/tunnel_state_machine/error_state.rs   | 13 +++
+ talpid-core/src/tunnel_state_machine/mod.rs   | 60 +++++++++++++
+ 13 files changed, 416 insertions(+), 2 deletions(-)
+ create mode 100644 mullvad-management-interface/src/types/conversions/mesh.rs
+
+diff --git a/mullvad-daemon/src/lib.rs b/mullvad-daemon/src/lib.rs
+index 44672639ac..5471123111 100644
+--- a/mullvad-daemon/src/lib.rs
++++ b/mullvad-daemon/src/lib.rs
+@@ -285,6 +285,16 @@ pub enum DaemonCommand {
+     SetRelaySettings(ResponseTx<(), settings::Error>, RelaySettings),
+     /// Set the allow LAN setting.
+     SetAllowLan(ResponseTx<(), settings::Error>, bool),
++    /// Burrow: validate, persist and apply the mesh integration setting. Replies `Ok` only once
++    /// the policy is stored and the current tunnel state applied it without error.
++    SetMeshIntegration(
++        ResponseTx<(), String>,
++        mullvad_types::settings::mesh::MeshIntegration,
++    ),
++    /// Burrow: the stored mesh integration setting and whether it is installed.
++    GetMeshIntegrationStatus(
++        oneshot::Sender<(mullvad_types::settings::mesh::MeshIntegration, bool)>,
++    ),
+     /// Set the beta program setting.
+     SetShowBetaReleases(ResponseTx<(), settings::Error>, bool),
+     /// Set the lockdown_mode setting.
+@@ -693,6 +703,8 @@ pub struct Daemon {
+     parameters_generator: tunnel::ParametersGenerator,
+     shutdown_tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+     tunnel_state_machine_handle: TunnelStateMachineHandle,
++    /// Burrow: whether the mesh policy was installed by the last `SetMeshIntegration`.
++    mesh_enforced: Arc<std::sync::atomic::AtomicBool>,
+     #[cfg(target_os = "windows")]
+     volume_update_tx: mpsc::UnboundedSender<()>,
+     location_handler: GeoIpHandler,
+@@ -944,6 +956,9 @@ impl Daemon {
+                 reset_firewall: *target_state != TargetState::Secured,
+                 #[cfg(any(target_os = "windows", target_os = "android", target_os = "macos"))]
+                 exclude_paths,
++                // Burrow: normalized on load, so this only fails if the platform changed.
++                #[cfg(any(target_os = "linux", target_os = "windows"))]
++                mesh_policy: settings.mesh_integration.to_policy().ok().flatten(),
+             },
+             parameters_generator.clone(),
+             config.log_dir,
+@@ -1081,6 +1096,7 @@ impl Daemon {
+             parameters_generator,
+             shutdown_tasks: vec![],
+             tunnel_state_machine_handle,
++            mesh_enforced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             #[cfg(target_os = "windows")]
+             volume_update_tx,
+             location_handler,
+@@ -1531,6 +1547,14 @@ impl Daemon {
+             ClearAccountHistory(tx) => self.on_clear_account_history(tx).await,
+             SetRelaySettings(tx, update) => self.on_set_relay_settings(tx, update).await,
+             SetAllowLan(tx, allow_lan) => self.on_set_allow_lan(tx, allow_lan).await,
++            SetMeshIntegration(tx, mesh) => self.on_set_mesh_integration(tx, mesh).await,
++            GetMeshIntegrationStatus(tx) => {
++                let status = (
++                    self.settings.mesh_integration.clone(),
++                    self.mesh_enforced.load(std::sync::atomic::Ordering::SeqCst),
++                );
++                Self::oneshot_send(tx, status, "get_mesh_integration_status response");
++            }
+             SetShowBetaReleases(tx, enabled) => self.on_set_show_beta_releases(tx, enabled).await,
+             #[cfg(not(target_os = "android"))]
+             SetLockdownMode(tx, lockdown_mode) => {
+@@ -2575,6 +2599,69 @@ impl Daemon {
+         }
+     }
+ 
++    /// Burrow: see [`DaemonCommand::SetMeshIntegration`].
++    async fn on_set_mesh_integration(
++        &mut self,
++        tx: ResponseTx<(), String>,
++        mut mesh: mullvad_types::settings::mesh::MeshIntegration,
++    ) {
++        if !mesh.enabled {
++            mesh = Default::default();
++        }
++        // Validate before persisting: a rejected setting leaves the current policy in place.
++        #[cfg_attr(
++            not(any(target_os = "linux", target_os = "windows")),
++            allow(unused_variables)
++        )]
++        let policy = match mesh.to_policy() {
++            Ok(policy) => policy,
++            Err(error) => {
++                log::error!("Rejecting invalid mesh integration setting: {error}");
++                Self::oneshot_send(
++                    tx,
++                    Err(format!("Invalid mesh integration setting: {error}")),
++                    "set_mesh_integration response",
++                );
++                return;
++            }
++        };
++        if let Err(error) = self
++            .settings
++            .update(move |settings| settings.mesh_integration = mesh)
++            .await
++        {
++            let error = error.display_chain_with_msg("Unable to save settings");
++            log::error!("{error}");
++            Self::oneshot_send(tx, Err(error), "set_mesh_integration response");
++            return;
++        }
++
++        let enforced = self.mesh_enforced.clone();
++        enforced.store(false, std::sync::atomic::Ordering::SeqCst);
++
++        #[cfg(any(target_os = "linux", target_os = "windows"))]
++        {
++            let (result_tx, result_rx) = oneshot::channel();
++            self.send_tunnel_command(TunnelCommand::SetMeshPolicy(policy, result_tx));
++            tokio::spawn(async move {
++                let result = match result_rx.await {
++                    Ok(Ok(installed)) => {
++                        enforced.store(installed, std::sync::atomic::Ordering::SeqCst);
++                        Ok(())
++                    }
++                    Ok(Err(error)) => {
++                        log::error!("Failed to apply mesh policy: {error}");
++                        Err(error)
++                    }
++                    Err(_) => Err("The tunnel state machine is down".to_owned()),
++                };
++                Self::oneshot_send(tx, result, "set_mesh_integration response");
++            });
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
++        Self::oneshot_send(tx, Ok(()), "set_mesh_integration response");
++    }
++
+     async fn on_set_show_beta_releases(
+         &mut self,
+         tx: ResponseTx<(), settings::Error>,
+diff --git a/mullvad-daemon/src/management_interface.rs b/mullvad-daemon/src/management_interface.rs
+index 9532dbcad1..55ed78492c 100644
+--- a/mullvad-daemon/src/management_interface.rs
++++ b/mullvad-daemon/src/management_interface.rs
+@@ -267,6 +267,35 @@ impl ManagementService for ManagementServiceImpl {
+         Ok(Response::new(()))
+     }
+ 
++    async fn set_mesh_integration(
++        &self,
++        request: Request<types::MeshIntegrationSettings>,
++    ) -> ServiceResult<()> {
++        log::debug!("set_mesh_integration");
++        let mesh = mullvad_types::settings::mesh::MeshIntegration::try_from(request.into_inner())
++            .map_err(|error| Status::invalid_argument(error.to_string()))?;
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::SetMeshIntegration(tx, mesh))?;
++        self.wait_for_result(rx)
++            .await?
++            .map_err(Status::failed_precondition)?;
++        Ok(Response::new(()))
++    }
++
++    async fn get_mesh_integration_status(
++        &self,
++        _: Request<()>,
++    ) -> ServiceResult<types::MeshIntegrationStatus> {
++        log::debug!("get_mesh_integration_status");
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::GetMeshIntegrationStatus(tx))?;
++        let (mesh, enforced) = self.wait_for_result(rx).await?;
++        Ok(Response::new(types::MeshIntegrationStatus {
++            settings: Some(types::MeshIntegrationSettings::from(&mesh)),
++            enforced,
++        }))
++    }
++
+     async fn set_show_beta_releases(&self, request: Request<bool>) -> ServiceResult<()> {
+         let enabled = request.into_inner();
+         log::debug!("set_show_beta_releases({})", enabled);
+diff --git a/mullvad-daemon/src/settings/mod.rs b/mullvad-daemon/src/settings/mod.rs
+index 4706f4b1b5..90a43e6707 100644
+--- a/mullvad-daemon/src/settings/mod.rs
++++ b/mullvad-daemon/src/settings/mod.rs
+@@ -129,10 +129,17 @@ impl SettingsPersister {
+     pub async fn load(settings_dir: &Path) -> Self {
+         let path = settings_dir.join(SETTINGS_FILE);
+         let LoadSettingsResult {
+-            settings,
+-            should_save,
++            mut settings,
++            mut should_save,
+         } = Self::load_inner(|| Self::load_from_file(&path)).await;
+ 
++        // Burrow: a stored mesh setting that no longer validates is replaced by the disabled
++        // default (no tailnet permits: the fail-closed direction).
++        if let Some(error) = settings.mesh_integration.normalize() {
++            log::error!("Discarding invalid mesh integration setting: {error}");
++            should_save = true;
++        }
++
+         let mut persister = SettingsPersister {
+             settings,
+             path,
+diff --git a/mullvad-management-interface/proto/management_interface.proto b/mullvad-management-interface/proto/management_interface.proto
+index 1b76561da2..be99e7f87f 100644
+--- a/mullvad-management-interface/proto/management_interface.proto
++++ b/mullvad-management-interface/proto/management_interface.proto
+@@ -41,6 +41,10 @@ service ManagementService {
+   // SettingsKeyList contains a list of settings to preserve during reset.
+   rpc ResetSettings(SettingsKeyList) returns (google.protobuf.Empty) {}
+   rpc SetAllowLan(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
++  // Burrow: mesh (tailnet) integration. Returns once the policy is stored and, if the current
++  // tunnel state applies a firewall policy, installed. On failure the daemon blocks.
++  rpc SetMeshIntegration(MeshIntegrationSettings) returns (google.protobuf.Empty) {}
++  rpc GetMeshIntegrationStatus(google.protobuf.Empty) returns (MeshIntegrationStatus) {}
+   rpc SetShowBetaReleases(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetLockdownMode(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetAutoConnect(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+@@ -1008,3 +1012,23 @@ message SplitFilterMigration {
+ 
+   Scenario scenario = 1;
+ }
++
++// Burrow: mesh (tailnet) integration setting. Field numbers are a contract with burrow-service.
++message MeshIntegrationSettings {
++  // false clears the policy (all other fields ignored).
++  bool enabled = 1;
++  string interface_name = 2;
++  repeated string tailnet_networks = 3;
++  repeated string tailnet_dns_servers = 4;
++  uint32 underlay_fwmark = 5;
++  uint32 underlay_fwmask = 6;
++  uint32 tailnet_route_table = 7;
++  bool underlay_via_tunnel = 8;
++  uint64 interface_luid = 9;
++}
++
++message MeshIntegrationStatus {
++  MeshIntegrationSettings settings = 1;
++  // The policy is installed for the current tunnel state.
++  bool enforced = 2;
++}
+diff --git a/mullvad-management-interface/src/types/conversions/mesh.rs b/mullvad-management-interface/src/types/conversions/mesh.rs
+new file mode 100644
+index 0000000000..c4966b3063
+--- /dev/null
++++ b/mullvad-management-interface/src/types/conversions/mesh.rs
+@@ -0,0 +1,63 @@
++//! Burrow: conversions for the mesh integration setting.
++
++use crate::types::{FromProtobufTypeError, proto};
++use mullvad_types::settings::mesh::MeshIntegration;
++
++impl From<&MeshIntegration> for proto::MeshIntegrationSettings {
++    fn from(mesh: &MeshIntegration) -> Self {
++        proto::MeshIntegrationSettings {
++            enabled: mesh.enabled,
++            interface_name: mesh.interface_name.clone(),
++            tailnet_networks: mesh
++                .tailnet_networks
++                .iter()
++                .map(|n| n.to_string())
++                .collect(),
++            tailnet_dns_servers: mesh
++                .tailnet_dns_servers
++                .iter()
++                .map(|a| a.to_string())
++                .collect(),
++            underlay_fwmark: mesh.underlay_fwmark,
++            underlay_fwmask: mesh.underlay_fwmask,
++            tailnet_route_table: mesh.tailnet_route_table,
++            underlay_via_tunnel: mesh.underlay_via_tunnel,
++            interface_luid: mesh.interface_luid,
++        }
++    }
++}
++
++impl TryFrom<proto::MeshIntegrationSettings> for MeshIntegration {
++    type Error = FromProtobufTypeError;
++
++    /// Parses the wire form. Disabled settings map to the disabled default, so that ignored
++    /// fields are not persisted. Policy validation is left to the daemon.
++    fn try_from(mesh: proto::MeshIntegrationSettings) -> Result<Self, Self::Error> {
++        if !mesh.enabled {
++            return Ok(MeshIntegration::default());
++        }
++        let tailnet_networks = mesh
++            .tailnet_networks
++            .iter()
++            .map(|n| n.parse())
++            .collect::<Result<Vec<_>, _>>()
++            .map_err(|_| FromProtobufTypeError::invalid_argument("invalid tailnet network"))?;
++        let tailnet_dns_servers = mesh
++            .tailnet_dns_servers
++            .iter()
++            .map(|a| a.parse())
++            .collect::<Result<Vec<_>, _>>()
++            .map_err(|_| FromProtobufTypeError::invalid_argument("invalid tailnet DNS server"))?;
++        Ok(MeshIntegration {
++            enabled: true,
++            interface_name: mesh.interface_name,
++            interface_luid: mesh.interface_luid,
++            tailnet_networks,
++            tailnet_dns_servers,
++            underlay_fwmark: mesh.underlay_fwmark,
++            underlay_fwmask: mesh.underlay_fwmask,
++            tailnet_route_table: mesh.tailnet_route_table,
++            underlay_via_tunnel: mesh.underlay_via_tunnel,
++        })
++    }
++}
+diff --git a/mullvad-management-interface/src/types/conversions/mod.rs b/mullvad-management-interface/src/types/conversions/mod.rs
+index 951b736e5a..613741c975 100644
+--- a/mullvad-management-interface/src/types/conversions/mod.rs
++++ b/mullvad-management-interface/src/types/conversions/mod.rs
+@@ -8,6 +8,7 @@ mod device;
+ mod features;
+ mod location;
+ mod logging;
++mod mesh;
+ mod net;
+ pub mod relay_constraints;
+ mod relay_list;
+diff --git a/mullvad-management-interface/src/types/conversions/settings.rs b/mullvad-management-interface/src/types/conversions/settings.rs
+index e3337e525e..7c53db8a22 100644
+--- a/mullvad-management-interface/src/types/conversions/settings.rs
++++ b/mullvad-management-interface/src/types/conversions/settings.rs
+@@ -183,6 +183,8 @@ impl TryFrom<proto::Settings> for mullvad_types::settings::Settings {
+             // included in the serializable settings, such as the below value.
+             #[cfg(not(target_os = "android"))]
+             rollout_threshold_seed: None,
++            // Burrow: not part of the gRPC settings blob; use GetMeshIntegrationStatus.
++            mesh_integration: Default::default(),
+         })
+     }
+ }
+diff --git a/talpid-core/src/tunnel_state_machine/connected_state.rs b/talpid-core/src/tunnel_state_machine/connected_state.rs
+index 0a812f7e7a..9d6d777be0 100644
+--- a/talpid-core/src/tunnel_state_machine/connected_state.rs
++++ b/talpid-core/src/tunnel_state_machine/connected_state.rs
+@@ -256,6 +256,39 @@ impl ConnectedState {
+         use self::EventConsequence::*;
+ 
+         match command {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            Some(TunnelCommand::SetMeshPolicy(policy, tx)) => {
++                // Burrow: apply the mesh policy; block on any failure.
++                match shared_values.set_mesh_policy(policy) {
++                    Err(error) => {
++                        let _ = tx.send(Err(error));
++                        self.disconnect(
++                            shared_values,
++                            AfterDisconnect::Block(
++                                talpid_types::tunnel::ErrorStateCause::SetFirewallPolicyError(
++                                    talpid_types::tunnel::FirewallPolicyError::Generic,
++                                ),
++                            ),
++                        )
++                    }
++                    Ok(()) => match self.set_firewall_policy(shared_values) {
++                        Ok(()) => {
++                            let _ = tx.send(Ok(true));
++                            SameState(self)
++                        }
++                        Err(error) => {
++                            let _ =
++                                tx.send(Err(format!("Failed to apply firewall policy: {error}")));
++                            self.disconnect(
++                                shared_values,
++                                AfterDisconnect::Block(ErrorStateCause::SetFirewallPolicyError(
++                                    error,
++                                )),
++                            )
++                        }
++                    },
++                }
++            }
+             Some(TunnelCommand::AllowLan(allow_lan, complete_tx)) => {
+                 let consequence = if shared_values.set_allow_lan(allow_lan) {
+                     #[cfg(target_os = "android")]
+diff --git a/talpid-core/src/tunnel_state_machine/connecting_state.rs b/talpid-core/src/tunnel_state_machine/connecting_state.rs
+index 6e82d3ec07..20db719139 100644
+--- a/talpid-core/src/tunnel_state_machine/connecting_state.rs
++++ b/talpid-core/src/tunnel_state_machine/connecting_state.rs
+@@ -417,6 +417,44 @@ impl ConnectingState {
+         use self::EventConsequence::*;
+ 
+         match command {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            Some(TunnelCommand::SetMeshPolicy(policy, tx)) => {
++                // Burrow: apply the mesh policy; block on any failure.
++                match shared_values.set_mesh_policy(policy) {
++                    Err(error) => {
++                        let _ = tx.send(Err(error));
++                        self.disconnect(
++                            shared_values,
++                            AfterDisconnect::Block(
++                                talpid_types::tunnel::ErrorStateCause::SetFirewallPolicyError(
++                                    talpid_types::tunnel::FirewallPolicyError::Generic,
++                                ),
++                            ),
++                        )
++                    }
++                    Ok(()) => match Self::set_firewall_policy(
++                        shared_values,
++                        &self.tunnel_parameters,
++                        &self.tunnel_metadata,
++                        self.allowed_tunnel_traffic.clone(),
++                    ) {
++                        Ok(()) => {
++                            let _ = tx.send(Ok(true));
++                            SameState(self)
++                        }
++                        Err(error) => {
++                            let _ =
++                                tx.send(Err(format!("Failed to apply firewall policy: {error}")));
++                            self.disconnect(
++                                shared_values,
++                                AfterDisconnect::Block(ErrorStateCause::SetFirewallPolicyError(
++                                    error,
++                                )),
++                            )
++                        }
++                    },
++                }
++            }
+             Some(TunnelCommand::AllowLan(allow_lan, complete_tx)) => {
+                 let consequence = if shared_values.set_allow_lan(allow_lan) {
+                     #[cfg(target_os = "android")]
+diff --git a/talpid-core/src/tunnel_state_machine/disconnected_state.rs b/talpid-core/src/tunnel_state_machine/disconnected_state.rs
+index b0e0125b65..1735f06f8a 100644
+--- a/talpid-core/src/tunnel_state_machine/disconnected_state.rs
++++ b/talpid-core/src/tunnel_state_machine/disconnected_state.rs
+@@ -170,6 +170,46 @@ impl TunnelState for DisconnectedState {
+         use self::EventConsequence::*;
+ 
+         match runtime.block_on(commands.next()) {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            Some(TunnelCommand::SetMeshPolicy(policy, tx)) => {
++                // Burrow: apply the mesh policy. Without lockdown mode no firewall policy is
++                // active here; the mesh policy is installed on the next transition.
++                let result = shared_values.set_mesh_policy(policy).and_then(|()| {
++                    if shared_values.lockdown_mode.bool() {
++                        let policy = FirewallPolicy::Blocked {
++                            allow_lan: shared_values.allow_lan,
++                            allowed_endpoint: Some(shared_values.allowed_endpoint.clone()),
++                        };
++                        shared_values
++                            .firewall
++                            .apply_policy(policy)
++                            .map(|()| true)
++                            .map_err(|error| {
++                                error.display_chain_with_msg(
++                                    "Failed to apply blocking firewall policy for disconnected state",
++                                )
++                            })
++                    } else {
++                        Ok(false)
++                    }
++                });
++                match result {
++                    Ok(enforced) => {
++                        let _ = tx.send(Ok(enforced));
++                        SameState(self)
++                    }
++                    Err(error) => {
++                        log::error!("{error}");
++                        let _ = tx.send(Err(error));
++                        NewState(super::ErrorState::enter(
++                            shared_values,
++                            talpid_types::tunnel::ErrorStateCause::SetFirewallPolicyError(
++                                talpid_types::tunnel::FirewallPolicyError::Generic,
++                            ),
++                        ))
++                    }
++                }
++            }
+             Some(TunnelCommand::AllowLan(allow_lan, complete_tx)) => {
+                 if shared_values.set_allow_lan(allow_lan) {
+                     Self::set_firewall_policy(shared_values, false);
+diff --git a/talpid-core/src/tunnel_state_machine/disconnecting_state.rs b/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
+index 4f4953e6d8..7ed7de8b60 100644
+--- a/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
++++ b/talpid-core/src/tunnel_state_machine/disconnecting_state.rs
+@@ -57,6 +57,23 @@ impl DisconnectingState {
+         shared_values: &mut SharedTunnelStateValues,
+     ) -> EventConsequence {
+         match command {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            Some(TunnelCommand::SetMeshPolicy(policy, tx)) => {
++                // Burrow: stored now, installed when the next state applies its policy.
++                match shared_values.set_mesh_policy(policy) {
++                    Ok(()) => {
++                        let _ = tx.send(Ok(false));
++                    }
++                    Err(error) => {
++                        let _ = tx.send(Err(error));
++                        self.after_disconnect = AfterDisconnect::Block(
++                            talpid_types::tunnel::ErrorStateCause::SetFirewallPolicyError(
++                                talpid_types::tunnel::FirewallPolicyError::Generic,
++                            ),
++                        );
++                    }
++                }
++            }
+             Some(TunnelCommand::AllowLan(allow_lan, complete_tx)) => {
+                 let _ = shared_values.set_allow_lan(allow_lan);
+                 let _ = complete_tx.send(());
+diff --git a/talpid-core/src/tunnel_state_machine/error_state.rs b/talpid-core/src/tunnel_state_machine/error_state.rs
+index 9afc099bf2..04826b85a1 100644
+--- a/talpid-core/src/tunnel_state_machine/error_state.rs
++++ b/talpid-core/src/tunnel_state_machine/error_state.rs
+@@ -120,6 +120,19 @@ impl TunnelState for ErrorState {
+         use self::EventConsequence::*;
+ 
+         match runtime.block_on(commands.next()) {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            Some(TunnelCommand::SetMeshPolicy(policy, tx)) => {
++                // Burrow: already blocking; stay here on failure.
++                let result = shared_values
++                    .set_mesh_policy(policy)
++                    .and_then(|()| {
++                        Self::set_firewall_policy(shared_values)
++                            .map_err(|error| format!("Failed to apply firewall policy: {error}"))
++                    })
++                    .map(|()| true);
++                let _ = tx.send(result);
++                SameState(self)
++            }
+             Some(TunnelCommand::AllowLan(allow_lan, complete_tx)) => {
+                 let consequence = if shared_values.set_allow_lan(allow_lan) {
+                     #[cfg(target_os = "android")]
+diff --git a/talpid-core/src/tunnel_state_machine/mod.rs b/talpid-core/src/tunnel_state_machine/mod.rs
+index fde54ecf08..1888259cd2 100644
+--- a/talpid-core/src/tunnel_state_machine/mod.rs
++++ b/talpid-core/src/tunnel_state_machine/mod.rs
+@@ -112,6 +112,9 @@ pub struct InitialTunnelState {
+     /// Apps to exclude from the tunnel.
+     #[cfg(target_os = "android")]
+     pub exclude_paths: Vec<String>,
++    /// Burrow: validated mesh integration policy (`None`: disabled).
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    pub mesh_policy: Option<talpid_types::net::mesh::MeshPolicy>,
+ }
+ 
+ /// Identifiers for various network resources that should be unique to a given instance of a tunnel
+@@ -240,6 +243,16 @@ pub enum TunnelCommand {
+         oneshot::Sender<Result<(), split_tunnel::Error>>,
+         Vec<String>,
+     ),
++    /// Burrow: set the mesh integration policy (`None` disables it) and re-apply the current
++    /// state's firewall policy and the mesh routing rules. Replies `Ok(true)` once the policy
++    /// is installed, `Ok(false)` when it is stored but the current state applies no firewall
++    /// policy (it is installed on the next state transition), and `Err` when applying failed,
++    /// in which case the state machine enters (or stays in) the blocking error state.
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    SetMeshPolicy(
++        Option<talpid_types::net::mesh::MeshPolicy>,
++        oneshot::Sender<Result<bool, String>>,
++    ),
+ }
+ 
+ type TunnelCommandReceiver = stream::Fuse<mpsc::UnboundedReceiver<TunnelCommand>>;
+@@ -377,6 +390,8 @@ impl TunnelStateMachine {
+ 
+         #[cfg(target_os = "linux")]
+         let fwmark = args.linux_ids.fwmark;
++        #[cfg(target_os = "linux")]
++        let mesh_table_id = args.linux_ids.table_id;
+ 
+         let fw_args = FirewallArguments {
+             #[cfg(not(target_os = "android"))]
+@@ -481,9 +496,21 @@ impl TunnelStateMachine {
+             connectivity_check_was_enabled: None,
+             #[cfg(target_os = "macos")]
+             filtering_resolver,
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            mesh_policy: None,
++            #[cfg(target_os = "linux")]
++            mesh_table_id,
+         };
+ 
+         tokio::task::spawn_blocking(move || {
++            #[cfg(any(target_os = "linux", target_os = "windows"))]
++            if let Some(mesh_policy) = args.settings.mesh_policy {
++                if let Err(error) = shared_values.set_mesh_policy(Some(mesh_policy)) {
++                    // Fail closed: block until a valid policy is set again.
++                    log::error!("{error}; blocking until the mesh policy is set again");
++                    shared_values.lockdown_mode = LockdownMode::Enabled { persist: false };
++                }
++            }
+             let (initial_state, _) =
+                 DisconnectedState::enter(&mut shared_values, args.settings.reset_firewall);
+ 
+@@ -587,6 +614,13 @@ struct SharedTunnelStateValues {
+     /// Filtering resolver handle
+     #[cfg(target_os = "macos")]
+     filtering_resolver: crate::resolver::ResolverHandle,
++
++    /// Burrow: the mesh integration policy handed to the firewall and routing.
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    mesh_policy: Option<talpid_types::net::mesh::MeshPolicy>,
++    /// Burrow: the tunnel routing table that the mesh underlay rules point to.
++    #[cfg(target_os = "linux")]
++    mesh_table_id: u32,
+ }
+ 
+ impl SharedTunnelStateValues {
+@@ -648,6 +682,32 @@ impl SharedTunnelStateValues {
+             .map_err(|error| ErrorStateCause::from(&error))
+     }
+ 
++    /// Burrow: hand `policy` to the firewall (taking effect on the next applied firewall policy,
++    /// which the caller must apply) and replace the mesh routing rules.
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    pub fn set_mesh_policy(
++        &mut self,
++        policy: Option<talpid_types::net::mesh::MeshPolicy>,
++    ) -> Result<(), String> {
++        self.mesh_policy = policy.clone();
++        self.firewall
++            .set_mesh_policy(policy.clone())
++            .map_err(|error| error.display_chain_with_msg("Failed to set mesh firewall policy"))?;
++        #[cfg(target_os = "linux")]
++        {
++            let rules = policy
++                .as_ref()
++                .map(|policy| policy.routing_rules(self.mesh_table_id, true))
++                .unwrap_or_default();
++            self.runtime
++                .block_on(self.route_manager.set_mesh_routing_rules(rules))
++                .map_err(|error| {
++                    error.display_chain_with_msg("Failed to set mesh routing rules")
++                })?;
++        }
++        Ok(())
++    }
++
+     pub fn set_allow_lan(&mut self, allow_lan: bool) -> bool {
+         if self.allow_lan != allow_lan {
+             self.allow_lan = allow_lan;

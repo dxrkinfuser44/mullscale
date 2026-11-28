@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Burrow patch series <patches@burrow.invalid>
+Date: Fri, 20 Nov 2026 09:25:45 +1100
+Subject: [PATCH 1/8] burrow: product-neutral daemon service, IPC and data-dir
+ names
+
+Burrow ships a lightly patched copy of this daemon next to its own
+privileged service. Product branding must not use third-party
+trademarks, and the patched daemon must not collide with an official
+installation's service name, IPC endpoint, data directories, nftables
+table, cgroup or WFP/Hyper-V object names.
+
+- data/log/cache dirs: burrow-vpnd (Linux), "Burrow VPN Daemon" (Windows)
+- IPC endpoint: /var/run/burrow-vpnd, \.\pipe\burrow-vpnd
+- Windows service: BurrowVpnd / "Burrow VPN Daemon"
+- nftables table: burrow_vpnd; split-tunnel cgroup: burrow-vpnd-exclusions
+- WFP provider/sublayer and Hyper-V rule display names
+
+WFP/Hyper-V object GUIDs are intentionally unchanged: running this
+daemon side by side with an official installation on Windows is not
+supported, and the installer must refuse to do so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-daemon/src/lib.rs                  |  4 ++--
+ mullvad-paths/src/logs.rs                  |  4 ++--
+ mullvad-paths/src/rpc_socket.rs            |  4 ++--
+ mullvad-paths/src/unix.rs                  |  3 ++-
+ mullvad-paths/src/windows.rs               |  3 ++-
+ talpid-cgroup/src/lib.rs                   |  2 +-
+ talpid-core/src/firewall/linux.rs          |  2 +-
+ talpid-core/src/firewall/windows/hyperv.rs |  4 ++--
+ windows/winfw/src/winfw/mullvadobjects.cpp | 14 +++++++-------
+ 9 files changed, 21 insertions(+), 19 deletions(-)
+
+diff --git a/mullvad-daemon/src/lib.rs b/mullvad-daemon/src/lib.rs
+index 5a2e9ad60f..44672639ac 100644
+--- a/mullvad-daemon/src/lib.rs
++++ b/mullvad-daemon/src/lib.rs
+@@ -116,8 +116,8 @@ use tokio::io;
+ 
+ #[cfg(target_os = "windows")]
+ pub mod service {
+-    pub const SERVICE_NAME: &str = "MullvadVPN";
+-    pub const SERVICE_DISPLAY_NAME: &str = "Mullvad VPN Service";
++    pub const SERVICE_NAME: &str = "BurrowVpnd";
++    pub const SERVICE_DISPLAY_NAME: &str = "Burrow VPN Daemon";
+ }
+ 
+ /// Delay between generating a new WireGuard key and reconnecting
+diff --git a/mullvad-paths/src/logs.rs b/mullvad-paths/src/logs.rs
+index 8823632d6b..dde631ea37 100644
+--- a/mullvad-paths/src/logs.rs
++++ b/mullvad-paths/src/logs.rs
+@@ -40,8 +40,8 @@ pub fn get_default_log_dir() -> Result<PathBuf> {
+ pub fn frontend_log_dir() -> Result<PathBuf> {
+     use crate::Error;
+     let mullvad_dir = cfg_select! {
+-        any(target_os = "linux", target_os = "windows") => { "Mullvad VPN/logs" }
+-        target_os = "macos" => { "Library/Logs/Mullvad VPN" }
++        any(target_os = "linux", target_os = "windows") => { "Burrow VPN Daemon/logs" }
++        target_os = "macos" => { "Library/Logs/Burrow VPN Daemon" }
+     };
+     local_log_dir()
+         .map(|config_dir| config_dir.join(mullvad_dir))
+diff --git a/mullvad-paths/src/rpc_socket.rs b/mullvad-paths/src/rpc_socket.rs
+index 80eb4360d2..cb6985bfe9 100644
+--- a/mullvad-paths/src/rpc_socket.rs
++++ b/mullvad-paths/src/rpc_socket.rs
+@@ -9,10 +9,10 @@ pub fn get_rpc_socket_path() -> PathBuf {
+ 
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ pub fn get_default_rpc_socket_path() -> PathBuf {
+-    PathBuf::from("/var/run/mullvad-vpn")
++    PathBuf::from("/var/run/burrow-vpnd")
+ }
+ 
+ #[cfg(windows)]
+ pub fn get_default_rpc_socket_path() -> PathBuf {
+-    PathBuf::from("//./pipe/Mullvad VPN")
++    PathBuf::from("//./pipe/burrow-vpnd")
+ }
+diff --git a/mullvad-paths/src/unix.rs b/mullvad-paths/src/unix.rs
+index 5d5b3b03a1..90b66098ae 100644
+--- a/mullvad-paths/src/unix.rs
++++ b/mullvad-paths/src/unix.rs
+@@ -6,7 +6,8 @@ use std::{
+ 
+ use crate::{Error, Result, UserPermissions};
+ 
+-pub const PRODUCT_NAME: &str = "mullvad-vpn";
++/// Burrow: product-neutral daemon name (no third-party trademarks in branding).
++pub const PRODUCT_NAME: &str = "burrow-vpnd";
+ 
+ impl UserPermissions {
+     fn fs_permissions(self) -> fs::Permissions {
+diff --git a/mullvad-paths/src/windows.rs b/mullvad-paths/src/windows.rs
+index b9d6593cb1..3785811ba0 100644
+--- a/mullvad-paths/src/windows.rs
++++ b/mullvad-paths/src/windows.rs
+@@ -44,7 +44,8 @@ use windows_sys::{
+     core::GUID,
+ };
+ 
+-pub const PRODUCT_NAME: &str = "Mullvad VPN";
++/// Burrow: product-neutral daemon name (no third-party trademarks in branding).
++pub const PRODUCT_NAME: &str = "Burrow VPN Daemon";
+ 
+ pub fn get_allusersprofile_dir() -> Result<PathBuf> {
+     match std::env::var_os("ALLUSERSPROFILE") {
+diff --git a/talpid-cgroup/src/lib.rs b/talpid-cgroup/src/lib.rs
+index af0ff3f46f..c1c8d74092 100644
+--- a/talpid-cgroup/src/lib.rs
++++ b/talpid-cgroup/src/lib.rs
+@@ -8,7 +8,7 @@ use std::path::PathBuf;
+ pub mod v1;
+ pub mod v2;
+ 
+-pub const SPLIT_TUNNEL_CGROUP_NAME: &str = "mullvad-exclusions";
++pub const SPLIT_TUNNEL_CGROUP_NAME: &str = "burrow-vpnd-exclusions";
+ 
+ /// The path where linux normally mounts the cgroup2 filesystem.
+ pub const CGROUP2_DEFAULT_MOUNT_PATH: &str = "/sys/fs/cgroup";
+diff --git a/talpid-core/src/firewall/linux.rs b/talpid-core/src/firewall/linux.rs
+index b42125dfdf..ba825806be 100644
+--- a/talpid-core/src/firewall/linux.rs
++++ b/talpid-core/src/firewall/linux.rs
+@@ -60,7 +60,7 @@ pub enum Error {
+ 
+ /// TODO(linus): This crate is not supposed to be Mullvad-aware. So at some point this should be
+ /// replaced by allowing the table name to be configured from the public API of this crate.
+-const TABLE_NAME: &CStr = c"mullvad";
++const TABLE_NAME: &CStr = c"burrow_vpnd";
+ const IN_CHAIN_NAME: &CStr = c"input";
+ const OUT_CHAIN_NAME: &CStr = c"output";
+ const FORWARD_CHAIN_NAME: &CStr = c"forward";
+diff --git a/talpid-core/src/firewall/windows/hyperv.rs b/talpid-core/src/firewall/windows/hyperv.rs
+index a1ae83d7f3..9a5249cdab 100644
+--- a/talpid-core/src/firewall/windows/hyperv.rs
++++ b/talpid-core/src/firewall/windows/hyperv.rs
+@@ -1,10 +1,10 @@
+ use wmi::{IWbemClassWrapper, WMIConnection, WMIError};
+ 
+ /// Name of the blocking Hyper-V rule.
+-const BLOCK_OUTBOUND_RULE_ELEMENT_NAME: &str = "Mullvad VPN outbound block-all rule";
++const BLOCK_OUTBOUND_RULE_ELEMENT_NAME: &str = "Burrow VPN daemon outbound block-all rule";
+ 
+ /// Name of the blocking Hyper-V rule.
+-const BLOCK_INBOUND_RULE_ELEMENT_NAME: &str = "Mullvad VPN inbound block-all rule";
++const BLOCK_INBOUND_RULE_ELEMENT_NAME: &str = "Burrow VPN daemon inbound block-all rule";
+ 
+ /// Unique instance ID identifying the outbound blocking Hyper-V rule.
+ const BLOCK_OUTBOUND_RULE_UUID: &str = "{319400cb-0445-4c1b-a081-1cbc57cdbcb8}";
+diff --git a/windows/winfw/src/winfw/mullvadobjects.cpp b/windows/winfw/src/winfw/mullvadobjects.cpp
+index d148a54d8d..76bfb2a3b0 100644
+--- a/windows/winfw/src/winfw/mullvadobjects.cpp
++++ b/windows/winfw/src/winfw/mullvadobjects.cpp
+@@ -8,8 +8,8 @@ std::unique_ptr<wfp::ProviderBuilder> MullvadObjects::Provider()
+ 	auto builder = std::make_unique<wfp::ProviderBuilder>();
+ 
+ 	(*builder)
+-		.name(L"Mullvad VPN")
+-		.description(L"Mullvad VPN firewall integration")
++		.name(L"Burrow VPN daemon")
++		.description(L"Burrow VPN daemon firewall integration")
+ 		.key(MullvadGuids::Provider());
+ 
+ 	return builder;
+@@ -21,7 +21,7 @@ std::unique_ptr<wfp::SublayerBuilder> MullvadObjects::SublayerBaseline()
+ 	auto builder = std::make_unique<wfp::SublayerBuilder>();
+ 
+ 	(*builder)
+-		.name(L"Mullvad VPN baseline")
++		.name(L"Burrow VPN daemon baseline")
+ 		.description(L"Filters that enforce a good baseline")
+ 		.key(MullvadGuids::SublayerBaseline())
+ 		.provider(MullvadGuids::Provider())
+@@ -36,7 +36,7 @@ std::unique_ptr<wfp::SublayerBuilder> MullvadObjects::SublayerDns()
+ 	auto builder = std::make_unique<wfp::SublayerBuilder>();
+ 
+ 	(*builder)
+-		.name(L"Mullvad VPN DNS")
++		.name(L"Burrow VPN daemon DNS")
+ 		.description(L"Filters that restrict DNS traffic")
+ 		.key(MullvadGuids::SublayerDns())
+ 		.provider(MullvadGuids::Provider())
+@@ -51,8 +51,8 @@ std::unique_ptr<wfp::ProviderBuilder> MullvadObjects::ProviderPersistent()
+ 	auto builder = std::make_unique<wfp::ProviderBuilder>();
+ 
+ 	(*builder)
+-		.name(L"Mullvad VPN persistent")
+-		.description(L"Mullvad VPN firewall integration")
++		.name(L"Burrow VPN daemon persistent")
++		.description(L"Burrow VPN daemon firewall integration")
+ 		.persistent()
+ 		.key(MullvadGuids::ProviderPersistent());
+ 
+@@ -65,7 +65,7 @@ std::unique_ptr<wfp::SublayerBuilder> MullvadObjects::SublayerPersistent()
+ 	auto builder = std::make_unique<wfp::SublayerBuilder>();
+ 
+ 	(*builder)
+-		.name(L"Mullvad VPN persistent")
++		.name(L"Burrow VPN daemon persistent")
+ 		.description(L"Filters that restrict traffic before WinFw is initialized")
+ 		.key(MullvadGuids::SublayerPersistent())
+ 		.provider(MullvadGuids::ProviderPersistent())

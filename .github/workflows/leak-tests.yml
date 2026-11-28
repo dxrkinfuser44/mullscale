@@ -1,0 +1,59 @@
+name: Linux Leak Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "tests/linux/**"
+      - ".github/workflows/leak-tests.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "tests/linux/**"
+      - ".github/workflows/leak-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  netns-leak-tests:
+    name: Network-namespace leak tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install netns and packet-capture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 nftables tcpdump iputils-ping
+
+      - name: Build burrow binaries
+        run: cargo build --workspace --locked
+
+      - name: Run Linux netns leak test suite
+        run: |
+          set -euo pipefail
+          if [ ! -d "tests/linux" ]; then
+            echo "tests/linux directory not present yet."
+            exit 1
+          fi
+          shopt -s nullglob
+          scripts=(tests/linux/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No leak test scripts found in tests/linux/."
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            echo "=== Running netns leak test: $script ==="
+            sudo -E bash "$script"
+          done

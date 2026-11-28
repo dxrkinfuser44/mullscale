@@ -1,0 +1,904 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Burrow patch series <patches@burrow.invalid>
+Date: Fri, 20 Nov 2026 09:29:55 +1100
+Subject: [PATCH 3/8] talpid-types: add mesh integration policy and rule
+ planner
+
+Add talpid_types::net::mesh, describing how a co-located mesh VPN
+daemon (tailnet) is integrated with the tunnel:
+
+- MeshPolicy: optional mesh interface identity (Linux name, Windows
+  LUID), tailnet networks, tailnet DNS resolvers and the Linux underlay
+  socket mark/mask and tailnet routing table.
+- Strict validation that rejects malformed or ambiguous policies
+  instead of broadening them: canonical networks only, no overlap, no
+  default/overly broad or reserved (loopback, link-local, multicast,
+  unspecified, mapped) ranges, resolvers must be inside the tailnet,
+  bounded list sizes, Linux interface-name rules, non-zero Windows LUID,
+  sane mark/mask and non-reserved routing table, no collision with the
+  tunnel fwmark/table.
+- Pure planners shared by the platform implementations:
+  * firewall_plan(): tailnet ranges are guarded on every interface in
+    every state; permits on the mesh interface only exist while the
+    tunnel is connected and the interface is known (fail closed).
+  * routing_rules(): Linux policy-routing rules that send the
+    underlay-marked traffic to the tunnel table and tailnet destinations
+    to the tailnet table, each terminated by an unreachable rule.
+
+Unit tests cover validation and the generated plans on all platforms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ talpid-types/src/net/mesh.rs | 850 +++++++++++++++++++++++++++++++++++
+ talpid-types/src/net/mod.rs  |   1 +
+ 2 files changed, 851 insertions(+)
+ create mode 100644 talpid-types/src/net/mesh.rs
+
+diff --git a/talpid-types/src/net/mesh.rs b/talpid-types/src/net/mesh.rs
+new file mode 100644
+index 0000000000..47e01a0405
+--- /dev/null
++++ b/talpid-types/src/net/mesh.rs
+@@ -0,0 +1,850 @@
++//! Mesh ("tailnet") integration policy.
++//!
++//! Burrow patch. Describes how a co-located mesh VPN daemon is integrated with the tunnel:
++//!
++//! - its *underlay* (the encrypted packets the mesh daemon sends to peers, relays and its
++//!   coordination server) must be routed through the VPN tunnel and must never use the physical
++//!   interface directly, and
++//! - plaintext *tailnet* traffic is only permitted on the mesh interface, to and from the tailnet
++//!   address ranges, while the VPN tunnel is connected.
++//!
++//! Everything else is fail closed: traffic to or from the tailnet ranges is blocked on every
++//! other interface in every tunnel state, and the mesh interface is blocked entirely unless the
++//! tunnel is connected and the interface identity has been provided.
++//!
++//! The planner functions in this module are pure, so that the generated firewall and routing
++//! rule sets can be unit tested on every platform. The platform firewalls/route managers only
++//! translate the plans into nftables/policy-routing rules (Linux) or WFP filters (Windows).
++
++use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
++use serde::{Deserialize, Serialize};
++use std::{
++    fmt,
++    net::{IpAddr, Ipv4Addr, Ipv6Addr},
++};
++
++/// Default tailnet address ranges: the shared address space (RFC 6598) used for tailnet IPv4
++/// addresses, and the ULA prefix used for tailnet IPv6 addresses.
++pub const DEFAULT_TAILNET_NETWORKS: [IpNetwork; 2] = [
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(100, 64, 0, 0), 10).unwrap()),
++    IpNetwork::V6(
++        Ipv6Network::new_checked(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48).unwrap(),
++    ),
++];
++
++/// Default socket mark the mesh daemon puts on its underlay sockets on Linux.
++pub const DEFAULT_UNDERLAY_FWMARK: u32 = 0x0008_0000;
++/// Default mask applied when matching [`DEFAULT_UNDERLAY_FWMARK`].
++pub const DEFAULT_UNDERLAY_FWMASK: u32 = 0x00ff_0000;
++/// Default routing table holding the mesh daemon's tailnet routes on Linux.
++pub const DEFAULT_TAILNET_ROUTE_TABLE: u32 = 52;
++
++/// Linux policy-routing priority: underlay-marked packets look up the VPN tunnel table.
++///
++/// Must sort before the mesh daemon's own rules (which start at 5210) and before the VPN
++/// tunnel's own rules (which use fixed priorities in the 32764-32765 range).
++pub const MESH_RULE_PRIORITY_UNDERLAY: u32 = 5200;
++/// Linux policy-routing priority: underlay-marked packets that found no route are unreachable.
++pub const MESH_RULE_PRIORITY_UNDERLAY_BLOCK: u32 = 5201;
++/// Linux policy-routing priority: tailnet destinations look up the tailnet table.
++pub const MESH_RULE_PRIORITY_TAILNET: u32 = 5202;
++/// Linux policy-routing priority: tailnet destinations that found no route are unreachable.
++pub const MESH_RULE_PRIORITY_TAILNET_BLOCK: u32 = 5203;
++/// All policy-routing priorities reserved for mesh rules. Rules in this range are owned by the
++/// route manager and are replaced whenever the mesh policy changes.
++pub const MESH_RULE_PRIORITIES: std::ops::RangeInclusive<u32> =
++    MESH_RULE_PRIORITY_UNDERLAY..=MESH_RULE_PRIORITY_TAILNET_BLOCK;
++
++/// Maximum number of tailnet networks accepted in a policy.
++pub const MAX_TAILNET_NETWORKS: usize = 32;
++/// Maximum number of tailnet DNS resolvers accepted in a policy.
++pub const MAX_TAILNET_DNS_SERVERS: usize = 4;
++/// Broadest IPv4 tailnet network accepted in a policy.
++pub const MIN_TAILNET_PREFIX_V4: u8 = 8;
++/// Broadest IPv6 tailnet network accepted in a policy.
++pub const MIN_TAILNET_PREFIX_V6: u8 = 16;
++
++const IFNAMSIZ: usize = 16;
++
++/// Networks that may never be part of a tailnet policy, since permitting or blocking them on an
++/// arbitrary interface would break or bypass core host networking.
++const RESERVED_NETWORKS: [IpNetwork; 9] = [
++    // "This network" and the unspecified address.
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(0, 0, 0, 0), 8).unwrap()),
++    // Loopback.
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()),
++    // IPv4 link-local.
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(169, 254, 0, 0), 16).unwrap()),
++    // IPv4 multicast.
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(224, 0, 0, 0), 4).unwrap()),
++    // IPv4 reserved and limited broadcast.
++    IpNetwork::V4(Ipv4Network::new_checked(Ipv4Addr::new(240, 0, 0, 0), 4).unwrap()),
++    // IPv6 unspecified and loopback, and IPv4-mapped addresses.
++    IpNetwork::V6(Ipv6Network::new_checked(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96).unwrap()),
++    IpNetwork::V6(
++        Ipv6Network::new_checked(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96).unwrap(),
++    ),
++    // IPv6 link-local.
++    IpNetwork::V6(
++        Ipv6Network::new_checked(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
++    ),
++    // IPv6 multicast.
++    IpNetwork::V6(Ipv6Network::new_checked(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).unwrap()),
++];
++
++/// Identity of the mesh daemon's virtual network interface.
++#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub struct MeshInterface {
++    /// Interface name. Required on Linux, where it is resolved to an interface index every time
++    /// a firewall policy is applied.
++    pub name: String,
++    /// Interface LUID. Required on Windows, where WFP filters are keyed to it.
++    pub luid: u64,
++}
++
++/// How the mesh daemon's underlay is identified and routed on Linux.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub struct MeshUnderlayRouting {
++    /// Socket mark set by the mesh daemon on its underlay sockets.
++    pub fwmark: u32,
++    /// Mask applied before comparing against `fwmark`.
++    pub fwmask: u32,
++    /// Routing table in which the mesh daemon installs its tailnet routes.
++    pub route_table: u32,
++}
++
++impl Default for MeshUnderlayRouting {
++    fn default() -> Self {
++        MeshUnderlayRouting {
++            fwmark: DEFAULT_UNDERLAY_FWMARK,
++            fwmask: DEFAULT_UNDERLAY_FWMASK,
++            route_table: DEFAULT_TAILNET_ROUTE_TABLE,
++        }
++    }
++}
++
++/// Active mesh integration policy. Only exists while mesh integration is enabled.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct MeshPolicy {
++    /// Mesh interface identity. `None` enforces underlay routing and the tailnet leak guard
++    /// only; the tailnet itself stays blocked.
++    pub interface: Option<MeshInterface>,
++    /// Address ranges reachable over the mesh interface.
++    pub tailnet_networks: Vec<IpNetwork>,
++    /// Resolvers on the tailnet that may be queried over the mesh interface (UDP/TCP 53).
++    /// Every resolver must be inside `tailnet_networks`.
++    pub tailnet_dns_servers: Vec<IpAddr>,
++    /// Underlay identification and routing (Linux only, ignored elsewhere).
++    pub underlay: MeshUnderlayRouting,
++}
++
++/// Platform whose constraints a [`MeshPolicy`] is validated against.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MeshPlatform {
++    /// Interfaces are identified by name, underlay by socket mark.
++    Linux,
++    /// Interfaces are identified by LUID.
++    Windows,
++}
++
++impl MeshPlatform {
++    /// The platform this crate was compiled for, if mesh integration is supported on it.
++    pub const fn current() -> Option<Self> {
++        if cfg!(target_os = "linux") {
++            Some(MeshPlatform::Linux)
++        } else if cfg!(target_os = "windows") {
++            Some(MeshPlatform::Windows)
++        } else {
++            None
++        }
++    }
++}
++
++/// Reasons for rejecting a [`MeshPolicy`].
++#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
++pub enum MeshPolicyError {
++    #[error("Mesh integration is not supported on this platform")]
++    UnsupportedPlatform,
++    #[error("At least one tailnet network is required")]
++    NoTailnetNetworks,
++    #[error("Too many tailnet networks (at most {MAX_TAILNET_NETWORKS})")]
++    TooManyTailnetNetworks,
++    #[error("Too many tailnet DNS servers (at most {MAX_TAILNET_DNS_SERVERS})")]
++    TooManyDnsServers,
++    #[error("Tailnet network {0} has host bits set")]
++    NonCanonicalNetwork(IpNetwork),
++    #[error("Tailnet network {0} is too broad")]
++    NetworkTooBroad(IpNetwork),
++    #[error("Tailnet network {0} overlaps a reserved network")]
++    ReservedNetwork(IpNetwork),
++    #[error("Tailnet networks {0} and {1} overlap")]
++    OverlappingNetworks(IpNetwork, IpNetwork),
++    #[error("Tailnet DNS server {0} is not inside a tailnet network")]
++    DnsServerOutsideTailnet(IpAddr),
++    #[error("Invalid mesh interface name")]
++    InvalidInterfaceName,
++    #[error("Missing or zero mesh interface LUID")]
++    InvalidInterfaceLuid,
++    #[error("Invalid mesh underlay mark or mask")]
++    InvalidUnderlayMark,
++    #[error("Mesh underlay mark collides with the tunnel firewall mark")]
++    UnderlayMarkCollision,
++    #[error("Invalid or reserved tailnet routing table")]
++    InvalidRouteTable,
++}
++
++impl MeshPolicy {
++    /// Create a policy using the default tailnet ranges and underlay settings, without
++    /// tailnet DNS servers.
++    pub fn with_defaults(interface: Option<MeshInterface>) -> Self {
++        MeshPolicy {
++            interface,
++            tailnet_networks: DEFAULT_TAILNET_NETWORKS.to_vec(),
++            tailnet_dns_servers: vec![],
++            underlay: MeshUnderlayRouting::default(),
++        }
++    }
++
++    /// Validate the policy for the platform this crate was compiled for.
++    pub fn validate(&self) -> Result<(), MeshPolicyError> {
++        let platform = MeshPlatform::current().ok_or(MeshPolicyError::UnsupportedPlatform)?;
++        self.validate_for(platform)
++    }
++
++    /// Validate the policy against the constraints of `platform`. Rejects malformed and
++    /// ambiguous policies instead of normalizing or broadening them.
++    pub fn validate_for(&self, platform: MeshPlatform) -> Result<(), MeshPolicyError> {
++        if self.tailnet_networks.is_empty() {
++            return Err(MeshPolicyError::NoTailnetNetworks);
++        }
++        if self.tailnet_networks.len() > MAX_TAILNET_NETWORKS {
++            return Err(MeshPolicyError::TooManyTailnetNetworks);
++        }
++        if self.tailnet_dns_servers.len() > MAX_TAILNET_DNS_SERVERS {
++            return Err(MeshPolicyError::TooManyDnsServers);
++        }
++
++        for (i, net) in self.tailnet_networks.iter().enumerate() {
++            validate_tailnet_network(*net)?;
++            if let Some(other) = self.tailnet_networks[..i]
++                .iter()
++                .find(|other| networks_overlap(net, other))
++            {
++                return Err(MeshPolicyError::OverlappingNetworks(*other, *net));
++            }
++        }
++
++        for server in &self.tailnet_dns_servers {
++            if !self
++                .tailnet_networks
++                .iter()
++                .any(|net| net.contains(*server))
++            {
++                return Err(MeshPolicyError::DnsServerOutsideTailnet(*server));
++            }
++        }
++
++        if let Some(interface) = &self.interface {
++            match platform {
++                MeshPlatform::Linux => validate_interface_name(&interface.name)?,
++                MeshPlatform::Windows => {
++                    if interface.luid == 0 {
++                        return Err(MeshPolicyError::InvalidInterfaceLuid);
++                    }
++                }
++            }
++        }
++
++        if platform == MeshPlatform::Linux {
++            self.underlay.validate()?;
++        }
++
++        Ok(())
++    }
++
++    /// Firewall rules contributed by the mesh policy.
++    ///
++    /// `tunnel_connected` must only be `true` while the firewall is applying the policy for the
++    /// connected tunnel state. In every other state, the plan contains no permits and blocks the
++    /// tailnet ranges on every interface.
++    pub fn firewall_plan(&self, tunnel_connected: bool) -> MeshFirewallPlan {
++        let permit = match (&self.interface, tunnel_connected) {
++            (Some(interface), true) => Some(MeshPermit {
++                interface: interface.clone(),
++                networks: self.tailnet_networks.clone(),
++                dns_servers: self.tailnet_dns_servers.clone(),
++            }),
++            _ => None,
++        };
++        MeshFirewallPlan {
++            guard_networks: self.tailnet_networks.clone(),
++            permit,
++        }
++    }
++
++    /// Linux policy-routing rules that route the mesh underlay through the VPN tunnel table
++    /// (`tunnel_table`) and tailnet destinations through the tailnet table. Both are terminated
++    /// by unreachable rules, so that neither falls through to the main table and out the
++    /// physical interface when the respective table has no route.
++    pub fn routing_rules(&self, tunnel_table: u32, ipv6: bool) -> Vec<MeshRoutingRule> {
++        let mut families = vec![IpFamily::V4];
++        if ipv6 {
++            families.push(IpFamily::V6);
++        }
++
++        let mut rules = vec![];
++        for family in &families {
++            let selector = MeshRuleSelector::UnderlayMark {
++                family: *family,
++                fwmark: self.underlay.fwmark,
++                fwmask: self.underlay.fwmask,
++            };
++            rules.push(MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY,
++                selector: selector.clone(),
++                action: MeshRuleAction::LookupTable(tunnel_table),
++            });
++            rules.push(MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY_BLOCK,
++                selector,
++                action: MeshRuleAction::Unreachable,
++            });
++        }
++
++        let tailnet_networks = || {
++            self.tailnet_networks
++                .iter()
++                .filter(|net| ipv6 || net.is_ipv4())
++        };
++        for net in tailnet_networks() {
++            rules.push(MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET,
++                selector: MeshRuleSelector::Destination(*net),
++                action: MeshRuleAction::LookupTable(self.underlay.route_table),
++            });
++        }
++        for net in tailnet_networks() {
++            rules.push(MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET_BLOCK,
++                selector: MeshRuleSelector::Destination(*net),
++                action: MeshRuleAction::Unreachable,
++            });
++        }
++        rules
++    }
++}
++
++impl MeshUnderlayRouting {
++    /// Validate the mark, mask and table on their own.
++    pub fn validate(&self) -> Result<(), MeshPolicyError> {
++        if self.fwmark == 0 || self.fwmask == 0 || (self.fwmark & !self.fwmask) != 0 {
++            return Err(MeshPolicyError::InvalidUnderlayMark);
++        }
++        // 0: unspecified, 253: default, 254: main, 255: local
++        if matches!(self.route_table, 0 | 253 | 254 | 255) {
++            return Err(MeshPolicyError::InvalidRouteTable);
++        }
++        Ok(())
++    }
++
++    /// Check that the underlay settings cannot be confused with the tunnel's own firewall mark
++    /// and routing table.
++    pub fn check_collisions(
++        &self,
++        tunnel_fwmark: u32,
++        tunnel_table: u32,
++    ) -> Result<(), MeshPolicyError> {
++        if (tunnel_fwmark & self.fwmask) == self.fwmark {
++            return Err(MeshPolicyError::UnderlayMarkCollision);
++        }
++        if self.route_table == tunnel_table {
++            return Err(MeshPolicyError::InvalidRouteTable);
++        }
++        Ok(())
++    }
++}
++
++/// Firewall rules contributed by a [`MeshPolicy`] in a given tunnel state.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct MeshFirewallPlan {
++    /// Traffic to or from these networks is blocked on every interface, except on
++    /// `permit.interface` when `permit` is set. Must be evaluated before any other permit
++    /// (LAN, tunnel, split tunneling) so that tailnet ranges can never leave through the
++    /// physical interface or the VPN tunnel.
++    pub guard_networks: Vec<IpNetwork>,
++    /// Permits on the mesh interface. Only set in the connected state.
++    pub permit: Option<MeshPermit>,
++}
++
++/// Permits on the mesh interface.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct MeshPermit {
++    /// The only interface the permits apply to.
++    pub interface: MeshInterface,
++    /// Traffic to (outbound) and from (inbound) these networks is permitted, except DNS.
++    pub networks: Vec<IpNetwork>,
++    /// DNS (UDP/TCP 53) to these resolvers is permitted. DNS to any other tailnet address
++    /// remains blocked.
++    pub dns_servers: Vec<IpAddr>,
++}
++
++/// IP family of a routing rule.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum IpFamily {
++    V4,
++    V6,
++}
++
++/// A Linux policy-routing rule installed for mesh integration.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct MeshRoutingRule {
++    pub priority: u32,
++    pub selector: MeshRuleSelector,
++    pub action: MeshRuleAction,
++}
++
++/// What a [`MeshRoutingRule`] matches.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub enum MeshRuleSelector {
++    /// Packets whose firewall mark, masked by `fwmask`, equals `fwmark`.
++    UnderlayMark {
++        family: IpFamily,
++        fwmark: u32,
++        fwmask: u32,
++    },
++    /// Packets destined to the network.
++    Destination(IpNetwork),
++}
++
++impl MeshRuleSelector {
++    /// IP family matched by the rule.
++    pub fn family(&self) -> IpFamily {
++        match self {
++            MeshRuleSelector::UnderlayMark { family, .. } => *family,
++            MeshRuleSelector::Destination(net) if net.is_ipv4() => IpFamily::V4,
++            MeshRuleSelector::Destination(_) => IpFamily::V6,
++        }
++    }
++}
++
++/// What a [`MeshRoutingRule`] does with matched packets.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum MeshRuleAction {
++    LookupTable(u32),
++    Unreachable,
++}
++
++impl fmt::Display for MeshPolicy {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match &self.interface {
++            Some(interface) => write!(
++                f,
++                "interface \"{}\" (luid {:#x})",
++                interface.name, interface.luid
++            )?,
++            None => write!(f, "no interface")?,
++        }
++        write!(f, ", tailnet networks: [")?;
++        for (i, net) in self.tailnet_networks.iter().enumerate() {
++            if i > 0 {
++                write!(f, ", ")?;
++            }
++            write!(f, "{net}")?;
++        }
++        write!(f, "], tailnet DNS servers: [")?;
++        for (i, server) in self.tailnet_dns_servers.iter().enumerate() {
++            if i > 0 {
++                write!(f, ", ")?;
++            }
++            write!(f, "{server}")?;
++        }
++        write!(f, "]")
++    }
++}
++
++/// Validate a Linux interface name: 1-15 bytes of `[A-Za-z0-9_.-]`, not `.`/`..`, not the
++/// loopback interface.
++pub fn validate_interface_name(name: &str) -> Result<(), MeshPolicyError> {
++    let valid = !name.is_empty()
++        && name.len() < IFNAMSIZ
++        && name
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
++        && name != "."
++        && name != ".."
++        && name != "lo";
++    if valid {
++        Ok(())
++    } else {
++        Err(MeshPolicyError::InvalidInterfaceName)
++    }
++}
++
++fn validate_tailnet_network(net: IpNetwork) -> Result<(), MeshPolicyError> {
++    if net.ip() != net.network() {
++        return Err(MeshPolicyError::NonCanonicalNetwork(net));
++    }
++    let min_prefix = match net {
++        IpNetwork::V4(_) => MIN_TAILNET_PREFIX_V4,
++        IpNetwork::V6(_) => MIN_TAILNET_PREFIX_V6,
++    };
++    if net.prefix() < min_prefix {
++        return Err(MeshPolicyError::NetworkTooBroad(net));
++    }
++    if RESERVED_NETWORKS
++        .iter()
++        .any(|reserved| networks_overlap(&net, reserved))
++    {
++        return Err(MeshPolicyError::ReservedNetwork(net));
++    }
++    Ok(())
++}
++
++/// Two canonical networks of the same family overlap iff one contains the other's base address.
++fn networks_overlap(a: &IpNetwork, b: &IpNetwork) -> bool {
++    a.is_ipv4() == b.is_ipv4() && (a.contains(b.network()) || b.contains(a.network()))
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    fn net(s: &str) -> IpNetwork {
++        s.parse().unwrap()
++    }
++
++    fn linux_iface() -> MeshInterface {
++        MeshInterface {
++            name: "tailscale0".to_owned(),
++            luid: 0,
++        }
++    }
++
++    fn windows_iface() -> MeshInterface {
++        MeshInterface {
++            name: String::new(),
++            luid: 0x0006_0000_0100_0000,
++        }
++    }
++
++    #[test]
++    fn default_policy_is_valid() {
++        MeshPolicy::with_defaults(None)
++            .validate_for(MeshPlatform::Linux)
++            .unwrap();
++        MeshPolicy::with_defaults(Some(linux_iface()))
++            .validate_for(MeshPlatform::Linux)
++            .unwrap();
++        MeshPolicy::with_defaults(Some(windows_iface()))
++            .validate_for(MeshPlatform::Windows)
++            .unwrap();
++    }
++
++    #[test]
++    fn rejects_missing_interface_identity() {
++        let mut policy = MeshPolicy::with_defaults(Some(windows_iface()));
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::InvalidInterfaceName)
++        );
++        policy.interface = Some(linux_iface());
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Windows),
++            Err(MeshPolicyError::InvalidInterfaceLuid)
++        );
++    }
++
++    #[test]
++    fn rejects_bad_interface_names() {
++        for name in [
++            "",
++            "lo",
++            ".",
++            "..",
++            "a/b",
++            "tail scale",
++            "0123456789abcdef",
++            "eth0\n",
++        ] {
++            assert_eq!(
++                validate_interface_name(name),
++                Err(MeshPolicyError::InvalidInterfaceName),
++                "{name:?}"
++            );
++        }
++        for name in ["tailscale0", "ts-mesh.1", "0123456789abcde"] {
++            validate_interface_name(name).unwrap();
++        }
++    }
++
++    #[test]
++    fn rejects_broad_reserved_and_ambiguous_networks() {
++        let cases = [
++            (
++                net("0.0.0.0/0"),
++                MeshPolicyError::NetworkTooBroad(net("0.0.0.0/0")),
++            ),
++            (net("::/0"), MeshPolicyError::NetworkTooBroad(net("::/0"))),
++            (
++                net("64.0.0.0/2"),
++                MeshPolicyError::NetworkTooBroad(net("64.0.0.0/2")),
++            ),
++            (
++                net("127.0.0.0/8"),
++                MeshPolicyError::ReservedNetwork(net("127.0.0.0/8")),
++            ),
++            (
++                net("169.254.0.0/16"),
++                MeshPolicyError::ReservedNetwork(net("169.254.0.0/16")),
++            ),
++            (
++                net("224.0.0.0/8"),
++                MeshPolicyError::ReservedNetwork(net("224.0.0.0/8")),
++            ),
++            (
++                net("255.255.255.255/32"),
++                MeshPolicyError::ReservedNetwork(net("255.255.255.255/32")),
++            ),
++            (
++                net("fe80::/64"),
++                MeshPolicyError::ReservedNetwork(net("fe80::/64")),
++            ),
++            (
++                net("ff02::/16"),
++                MeshPolicyError::ReservedNetwork(net("ff02::/16")),
++            ),
++            (
++                net("::ffff:0:0/96"),
++                MeshPolicyError::ReservedNetwork(net("::ffff:0:0/96")),
++            ),
++            (
++                net("100.64.0.1/10"),
++                MeshPolicyError::NonCanonicalNetwork(net("100.64.0.1/10")),
++            ),
++        ];
++        for (network, expected) in cases {
++            let mut policy = MeshPolicy::with_defaults(None);
++            policy.tailnet_networks = vec![network];
++            assert_eq!(policy.validate_for(MeshPlatform::Linux), Err(expected));
++        }
++    }
++
++    #[test]
++    fn rejects_overlapping_networks() {
++        let mut policy = MeshPolicy::with_defaults(None);
++        policy.tailnet_networks.push(net("100.100.0.0/16"));
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::OverlappingNetworks(
++                net("100.64.0.0/10"),
++                net("100.100.0.0/16")
++            ))
++        );
++    }
++
++    #[test]
++    fn rejects_empty_and_oversized_lists() {
++        let mut policy = MeshPolicy::with_defaults(None);
++        policy.tailnet_networks.clear();
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::NoTailnetNetworks)
++        );
++
++        policy.tailnet_networks = (0..=MAX_TAILNET_NETWORKS)
++            .map(|i| net(&format!("10.{i}.0.0/16")))
++            .collect();
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::TooManyTailnetNetworks)
++        );
++
++        let mut policy = MeshPolicy::with_defaults(None);
++        policy.tailnet_dns_servers = vec!["100.100.100.100".parse().unwrap(); 5];
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::TooManyDnsServers)
++        );
++    }
++
++    #[test]
++    fn dns_servers_must_be_inside_tailnet() {
++        let mut policy = MeshPolicy::with_defaults(None);
++        policy.tailnet_dns_servers = vec![
++            "100.100.100.100".parse().unwrap(),
++            "fd7a:115c:a1e0::53".parse().unwrap(),
++        ];
++        policy.validate_for(MeshPlatform::Linux).unwrap();
++
++        policy.tailnet_dns_servers.push("1.1.1.1".parse().unwrap());
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::DnsServerOutsideTailnet(
++                "1.1.1.1".parse().unwrap()
++            ))
++        );
++    }
++
++    #[test]
++    fn underlay_validation() {
++        let valid = MeshUnderlayRouting::default();
++        valid.validate().unwrap();
++        // Mullvad's own fwmark/table must not be confused with the underlay
++        valid.check_collisions(0x6d6f6c65, 0x6d6f6c65).unwrap();
++
++        for underlay in [
++            MeshUnderlayRouting { fwmark: 0, ..valid },
++            MeshUnderlayRouting { fwmask: 0, ..valid },
++            MeshUnderlayRouting {
++                fwmark: 0x0108_0000,
++                ..valid
++            },
++        ] {
++            assert_eq!(
++                underlay.validate(),
++                Err(MeshPolicyError::InvalidUnderlayMark)
++            );
++        }
++        for route_table in [0, 253, 254, 255] {
++            assert_eq!(
++                MeshUnderlayRouting {
++                    route_table,
++                    ..valid
++                }
++                .validate(),
++                Err(MeshPolicyError::InvalidRouteTable)
++            );
++        }
++        assert_eq!(
++            valid.check_collisions(0x0008_1234, 1),
++            Err(MeshPolicyError::UnderlayMarkCollision)
++        );
++        assert_eq!(
++            valid.check_collisions(0x6d6f6c65, DEFAULT_TAILNET_ROUTE_TABLE),
++            Err(MeshPolicyError::InvalidRouteTable)
++        );
++
++        // The underlay is not validated on Windows, where it is unused.
++        let mut policy = MeshPolicy::with_defaults(Some(windows_iface()));
++        policy.underlay.fwmark = 0;
++        policy.validate_for(MeshPlatform::Windows).unwrap();
++        policy.interface = Some(linux_iface());
++        assert_eq!(
++            policy.validate_for(MeshPlatform::Linux),
++            Err(MeshPolicyError::InvalidUnderlayMark)
++        );
++    }
++
++    /// Fail closed: without a connected tunnel or a known interface, nothing is permitted and
++    /// the tailnet ranges are guarded on every interface.
++    #[test]
++    fn firewall_plan_without_permits() {
++        for (interface, connected) in [(None, false), (None, true), (Some(linux_iface()), false)] {
++            let policy = MeshPolicy::with_defaults(interface);
++            let plan = policy.firewall_plan(connected);
++            assert_eq!(plan.permit, None);
++            assert_eq!(plan.guard_networks, DEFAULT_TAILNET_NETWORKS.to_vec());
++        }
++    }
++
++    /// Permits only cover the mesh interface, the tailnet networks and the listed resolvers.
++    #[test]
++    fn firewall_plan_connected() {
++        let mut policy = MeshPolicy::with_defaults(Some(linux_iface()));
++        policy.tailnet_dns_servers = vec!["100.100.100.100".parse().unwrap()];
++        let plan = policy.firewall_plan(true);
++        assert_eq!(plan.guard_networks, DEFAULT_TAILNET_NETWORKS.to_vec());
++        let permit = plan.permit.unwrap();
++        assert_eq!(permit.interface, linux_iface());
++        assert_eq!(permit.networks, DEFAULT_TAILNET_NETWORKS.to_vec());
++        assert_eq!(
++            permit.dns_servers,
++            vec!["100.100.100.100".parse::<IpAddr>().unwrap()]
++        );
++        for net in &permit.networks {
++            assert!(plan.guard_networks.contains(net));
++        }
++    }
++
++    #[test]
++    fn routing_rules() {
++        let policy = MeshPolicy::with_defaults(None);
++        let tunnel_table = 0x6d6f6c65;
++        let rules = policy.routing_rules(tunnel_table, true);
++
++        let mark = |family| MeshRuleSelector::UnderlayMark {
++            family,
++            fwmark: DEFAULT_UNDERLAY_FWMARK,
++            fwmask: DEFAULT_UNDERLAY_FWMASK,
++        };
++        let expected = vec![
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY,
++                selector: mark(IpFamily::V4),
++                action: MeshRuleAction::LookupTable(tunnel_table),
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY_BLOCK,
++                selector: mark(IpFamily::V4),
++                action: MeshRuleAction::Unreachable,
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY,
++                selector: mark(IpFamily::V6),
++                action: MeshRuleAction::LookupTable(tunnel_table),
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_UNDERLAY_BLOCK,
++                selector: mark(IpFamily::V6),
++                action: MeshRuleAction::Unreachable,
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET,
++                selector: MeshRuleSelector::Destination(net("100.64.0.0/10")),
++                action: MeshRuleAction::LookupTable(DEFAULT_TAILNET_ROUTE_TABLE),
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET,
++                selector: MeshRuleSelector::Destination(net("fd7a:115c:a1e0::/48")),
++                action: MeshRuleAction::LookupTable(DEFAULT_TAILNET_ROUTE_TABLE),
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET_BLOCK,
++                selector: MeshRuleSelector::Destination(net("100.64.0.0/10")),
++                action: MeshRuleAction::Unreachable,
++            },
++            MeshRoutingRule {
++                priority: MESH_RULE_PRIORITY_TAILNET_BLOCK,
++                selector: MeshRuleSelector::Destination(net("fd7a:115c:a1e0::/48")),
++                action: MeshRuleAction::Unreachable,
++            },
++        ];
++        assert_eq!(rules, expected);
++
++        // Every rule uses a reserved priority, and every lookup is terminated by an unreachable
++        // rule with a higher priority number for the same selector.
++        for rule in &rules {
++            assert!(MESH_RULE_PRIORITIES.contains(&rule.priority));
++            if let MeshRuleAction::LookupTable(_) = rule.action {
++                assert!(rules.iter().any(|other| other.selector == rule.selector
++                    && other.action == MeshRuleAction::Unreachable
++                    && other.priority > rule.priority));
++            }
++        }
++
++        let v4_only = policy.routing_rules(tunnel_table, false);
++        assert!(
++            v4_only
++                .iter()
++                .all(|rule| rule.selector.family() == IpFamily::V4)
++        );
++        assert_eq!(v4_only.len(), 4);
++    }
++
++    #[test]
++    fn mesh_priorities_precede_mesh_daemon_rules() {
++        // The mesh daemon's own rules start at 5210; the bypass rule there sends underlay-marked
++        // packets to the main table, which must never be reached by the underlay.
++        assert!(*MESH_RULE_PRIORITIES.end() < 5210);
++    }
++}
+diff --git a/talpid-types/src/net/mod.rs b/talpid-types/src/net/mod.rs
+index 851fc153a0..819a2ab44f 100644
+--- a/talpid-types/src/net/mod.rs
++++ b/talpid-types/src/net/mod.rs
+@@ -12,6 +12,7 @@ use std::{
+     str::FromStr,
+ };
+ 
++pub mod mesh;
+ pub mod obfuscation;
+ pub mod proxy;
+ pub mod wireguard;

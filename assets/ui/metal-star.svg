@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="star-rim" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="35%" stop-color="#C7CCD4"/>
+      <stop offset="70%" stop-color="#4A4F59"/>
+      <stop offset="100%" stop-color="#B8BEC8"/>
+    </linearGradient>
+    <radialGradient id="star-body" cx="42%" cy="38%" r="58%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="28%" stop-color="#DCE0E6"/>
+      <stop offset="62%" stop-color="#7B818C"/>
+      <stop offset="88%" stop-color="#2E323A"/>
+      <stop offset="100%" stop-color="#9BA1AC"/>
+    </radialGradient>
+    <radialGradient id="star-spec" cx="38%" cy="34%" r="32%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path d="M128 24 C144 24 152 68 164 78 C176 88 224 88 228 104 C232 120 190 144 186 160 C182 176 206 220 192 230 C178 240 144 206 128 206 C112 206 78 240 64 230 C50 220 74 176 70 160 C66 144 24 120 28 104 C32 88 80 88 92 78 C104 68 112 24 128 24 Z"
+        fill="url(#star-body)" stroke="url(#star-rim)" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M128 38 C140 38 147 72 157 81 C167 90 206 91 209 104 C212 117 177 137 174 150 C171 163 190 199 179 207 C168 215 140 187 128 187 C116 187 88 215 77 207 C66 199 85 163 82 150 C79 137 44 117 47 104 C50 91 89 90 99 81 C109 72 116 38 128 38 Z"
+        fill="url(#star-spec)"/>
+</svg>

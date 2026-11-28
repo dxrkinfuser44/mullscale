@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Burrow patch series <patches@burrow.invalid>
+Date: Fri, 20 Nov 2026 09:33:33 +1100
+Subject: [PATCH 4/8] talpid-routing: fixed tunnel rule priorities and mesh
+ routing rules (Linux)
+
+Mesh integration requires a deterministic policy-routing order:
+
+  5200  fwmark <underlay>/<mask>  lookup <tunnel table>
+  5201  fwmark <underlay>/<mask>  unreachable
+  5202  to <tailnet net>          lookup <tailnet table>
+  5203  to <tailnet net>          unreachable
+  5210+ (mesh daemon's own rules: bypass mark -> main, tailnet table)
+  32764 lookup main suppress_prefixlength 0
+  32765 not fwmark <tunnel mark> lookup <tunnel table>
+
+Upstream creates the tunnel rules without a priority, so the kernel
+puts them in front of the first existing non-zero rule. After a
+reconnect that would put them in front of the mesh rules and route
+plaintext tailnet traffic into the VPN tunnel. Create them with the
+priorities the kernel assigns on a clean system instead. Rules are
+still matched without regard to priority when they are cleared.
+
+Add RouteManagerHandle::set_mesh_routing_rules(), which replaces every
+rule in the reserved mesh priority range (5200-5203) and refuses rules
+outside of it. Each lookup is terminated by an unreachable rule, so the
+mesh underlay can never fall through to the main table and leave via
+the physical interface while the tunnel table is empty, and tailnet
+destinations never fall through to the tunnel table.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ talpid-routing/src/unix/linux.rs | 209 ++++++++++++++++++++++++++++++-
+ talpid-routing/src/unix/mod.rs   |  23 ++++
+ 2 files changed, 230 insertions(+), 2 deletions(-)
+
+diff --git a/talpid-routing/src/unix/linux.rs b/talpid-routing/src/unix/linux.rs
+index 615f9b8130..08ddc9e3e6 100644
+--- a/talpid-routing/src/unix/linux.rs
++++ b/talpid-routing/src/unix/linux.rs
+@@ -13,7 +13,12 @@ use netlink_packet_core::{
+ };
+ use netlink_packet_route::route::RouteFlags;
+ use netlink_sys::AsyncSocket;
+-use talpid_types::ErrorExt;
++use talpid_types::{
++    ErrorExt,
++    net::mesh::{
++        IpFamily, MESH_RULE_PRIORITIES, MeshRoutingRule, MeshRuleAction, MeshRuleSelector,
++    },
++};
+ 
+ use futures::{
+     StreamExt, TryStreamExt,
+@@ -73,6 +78,81 @@ fn all_rules(fwmark: u32, table: u32) -> [RuleMessage; 4] {
+     ]
+ }
+ 
++/// Burrow: explicit priority of the rule sending unmarked traffic to the tunnel table.
++///
++/// Upstream lets the kernel pick a priority, which is "one less than the first non-zero
++/// priority". That places the tunnel rules *before* any mesh/tailnet rules that already exist
++/// whenever the tunnel reconnects, which would route tailnet destinations into the VPN tunnel.
++/// These values equal what the kernel assigns on a system with only the default rules.
++const NO_FWMARK_RULE_PRIORITY: u32 = 32765;
++/// Burrow: explicit priority of the rule looking up the main table without default routes.
++const SUPPRESS_RULE_PRIORITY: u32 = 32764;
++
++/// Return `rule` with an explicit priority. Priorities are only added when creating rules, so
++/// that rules are matched regardless of their priority when they are cleared.
++fn with_priority(mut rule: RuleMessage, priority: u32) -> RuleMessage {
++    rule.attributes.push(RuleAttribute::Priority(priority));
++    rule
++}
++
++/// Priority to create a rule returned by [all_rules] with.
++fn tunnel_rule_priority(rule: &RuleMessage) -> u32 {
++    if rule
++        .attributes
++        .contains(&RuleAttribute::SuppressPrefixLen(0))
++    {
++        SUPPRESS_RULE_PRIORITY
++    } else {
++        NO_FWMARK_RULE_PRIORITY
++    }
++}
++
++/// Burrow: translate a mesh routing rule into a netlink rule message.
++fn mesh_rule_message(rule: &MeshRoutingRule) -> RuleMessage {
++    let family = match rule.selector.family() {
++        IpFamily::V4 => AddressFamily::Inet,
++        IpFamily::V6 => AddressFamily::Inet6,
++    };
++    let action = match rule.action {
++        MeshRuleAction::LookupTable(_) => RuleAction::ToTable,
++        MeshRuleAction::Unreachable => RuleAction::Unreachable,
++    };
++    let mut header = RuleHeader {
++        family,
++        action,
++        ..RuleHeader::default()
++    };
++    let mut attributes = vec![RuleAttribute::Priority(rule.priority)];
++    match &rule.selector {
++        MeshRuleSelector::UnderlayMark { fwmark, fwmask, .. } => {
++            attributes.push(RuleAttribute::FwMark(*fwmark));
++            attributes.push(RuleAttribute::FwMask(*fwmask));
++        }
++        MeshRuleSelector::Destination(net) => {
++            header.dst_len = net.prefix();
++            attributes.push(RuleAttribute::Destination(net.network()));
++        }
++    }
++    if let MeshRuleAction::LookupTable(table) = rule.action {
++        attributes.push(RuleAttribute::Table(table));
++    }
++
++    let mut rule_msg = RuleMessage::default();
++    rule_msg.header = header;
++    rule_msg.attributes = attributes;
++    rule_msg
++}
++
++/// Return the priority of a rule as reported by the kernel.
++fn rule_priority(rule: &RuleMessage) -> Option<u32> {
++    rule.attributes
++        .iter()
++        .find_map(|attribute| match attribute {
++            RuleAttribute::Priority(priority) => Some(*priority),
++            _ => None,
++        })
++}
++
+ /// Create a routing rule that directs IPv4 packets without
+ /// `fwmark` set to look up routes from the routing table `table`.
+ fn no_fwmark_rule_v4(fwmark: u32, table: u32) -> RuleMessage {
+@@ -140,6 +220,10 @@ pub enum Error {
+     #[error("Cannot find a free routing table ID")]
+     NoFreeRoutingTableId,
+ 
++    /// A mesh routing rule did not use a reserved mesh priority.
++    #[error("Mesh routing rule outside the reserved priority range")]
++    InvalidMeshRule,
++
+     #[error("Shutting down route manager")]
+     Shutdown,
+ }
+@@ -199,7 +283,8 @@ impl RouteManagerImpl {
+             .iter()
+             .filter(|rule| rule.header.family == AddressFamily::Inet || enable_ipv6)
+         {
+-            let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRule((*rule).clone()));
++            let rule = with_priority(rule.clone(), tunnel_rule_priority(rule));
++            let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRule(rule));
+             req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+ 
+             let mut response = self.handle.request(req).map_err(Error::Netlink)?;
+@@ -253,6 +338,43 @@ impl RouteManagerImpl {
+         Ok(())
+     }
+ 
++    /// Burrow: replace all rules in the reserved mesh priority range with `rules`.
++    ///
++    /// Existing rules in the range are removed first. While the new rules are being added, the
++    /// underlay is protected by the firewall, which only lets traffic leave through the tunnel.
++    async fn set_mesh_rules(&mut self, rules: Vec<MeshRoutingRule>) -> Result<()> {
++        if let Some(rule) = rules
++            .iter()
++            .find(|rule| !MESH_RULE_PRIORITIES.contains(&rule.priority))
++        {
++            log::error!("Refusing mesh routing rule outside the reserved range: {rule:?}");
++            return Err(Error::InvalidMeshRule);
++        }
++
++        for rule in self.get_rules().await? {
++            if rule_priority(&rule).is_some_and(|priority| MESH_RULE_PRIORITIES.contains(&priority))
++            {
++                log::trace!("Removing mesh routing rule: {rule:?}");
++                self.delete_rule_if_exists(rule).await?;
++            }
++        }
++
++        for rule in &rules {
++            log::debug!("Adding mesh routing rule: {rule:?}");
++            let mut req =
++                NetlinkMessage::from(RouteNetlinkMessage::NewRule(mesh_rule_message(rule)));
++            req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
++
++            let mut response = self.handle.request(req).map_err(Error::Netlink)?;
++            while let Some(message) = response.next().await {
++                if let NetlinkPayload::Error(error) = message.payload {
++                    return Err(Error::Netlink(rtnetlink::Error::NetlinkError(error)));
++                }
++            }
++        }
++        Ok(())
++    }
++
+     async fn get_rules(&mut self) -> Result<Vec<RuleMessage>> {
+         let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetRule(RuleMessage::default()));
+         req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP;
+@@ -388,6 +510,9 @@ impl RouteManagerImpl {
+             RouteManagerCommand::ClearRoutingRules(result_tx) => {
+                 let _ = result_tx.send(self.clear_routing_rules().await);
+             }
++            RouteManagerCommand::SetMeshRoutingRules(rules, result_tx) => {
++                let _ = result_tx.send(self.set_mesh_rules(rules).await);
++            }
+             RouteManagerCommand::NewChangeListener(result_tx) => {
+                 let _ = result_tx.send(self.listen());
+             }
+@@ -939,6 +1064,86 @@ impl NetworkInterface {
+ #[cfg(test)]
+ mod test {
+     use super::*;
++    use talpid_types::net::mesh::{
++        DEFAULT_TAILNET_ROUTE_TABLE, DEFAULT_UNDERLAY_FWMARK, DEFAULT_UNDERLAY_FWMASK,
++        MESH_RULE_PRIORITY_TAILNET, MESH_RULE_PRIORITY_UNDERLAY_BLOCK, MeshPolicy,
++    };
++
++    /// Burrow: the tunnel rules get fixed priorities that sort after the mesh rules.
++    #[test]
++    fn test_tunnel_rule_priorities() {
++        for rule in all_rules(1, 2) {
++            let priority = tunnel_rule_priority(&rule);
++            assert!(priority > *MESH_RULE_PRIORITIES.end());
++            let rule = with_priority(rule, priority);
++            assert_eq!(rule_priority(&rule), Some(priority));
++        }
++        assert!(SUPPRESS_RULE_PRIORITY < NO_FWMARK_RULE_PRIORITY);
++        assert_eq!(
++            tunnel_rule_priority(&SUPPRESS_RULE_V6),
++            SUPPRESS_RULE_PRIORITY
++        );
++        assert_eq!(
++            tunnel_rule_priority(&no_fwmark_rule_v4(1, 2)),
++            NO_FWMARK_RULE_PRIORITY
++        );
++    }
++
++    /// Burrow: mesh rules are translated into the expected netlink messages.
++    #[test]
++    fn test_mesh_rule_messages() {
++        let rules = MeshPolicy::with_defaults(None).routing_rules(1234, true);
++        let messages: Vec<_> = rules.iter().map(mesh_rule_message).collect();
++
++        // Underlay mark -> tunnel table
++        assert_eq!(messages[0].header.family, AddressFamily::Inet);
++        assert_eq!(messages[0].header.action, RuleAction::ToTable);
++        assert_eq!(
++            messages[0].attributes,
++            vec![
++                RuleAttribute::Priority(rules[0].priority),
++                RuleAttribute::FwMark(DEFAULT_UNDERLAY_FWMARK),
++                RuleAttribute::FwMask(DEFAULT_UNDERLAY_FWMASK),
++                RuleAttribute::Table(1234),
++            ]
++        );
++        // Underlay mark -> unreachable
++        assert_eq!(messages[1].header.action, RuleAction::Unreachable);
++        assert_eq!(
++            messages[1].attributes,
++            vec![
++                RuleAttribute::Priority(MESH_RULE_PRIORITY_UNDERLAY_BLOCK),
++                RuleAttribute::FwMark(DEFAULT_UNDERLAY_FWMARK),
++                RuleAttribute::FwMask(DEFAULT_UNDERLAY_FWMASK),
++            ]
++        );
++        assert_eq!(messages[2].header.family, AddressFamily::Inet6);
++
++        // Tailnet destination -> tailnet table
++        let tailnet = messages
++            .iter()
++            .find(|msg| rule_priority(msg) == Some(MESH_RULE_PRIORITY_TAILNET))
++            .unwrap();
++        assert_eq!(tailnet.header.dst_len, 10);
++        assert_eq!(tailnet.header.action, RuleAction::ToTable);
++        assert!(
++            tailnet
++                .attributes
++                .contains(&RuleAttribute::Destination(IpAddr::V4(Ipv4Addr::new(
++                    100, 64, 0, 0
++                ))))
++        );
++        assert!(
++            tailnet
++                .attributes
++                .contains(&RuleAttribute::Table(DEFAULT_TAILNET_ROUTE_TABLE))
++        );
++
++        for msg in &messages {
++            assert!(MESH_RULE_PRIORITIES.contains(&rule_priority(msg).unwrap()));
++            assert_eq!(msg.header.table, 0);
++        }
++    }
+ 
+     /// Tests if dropping inside a tokio runtime panics
+     #[test]
+diff --git a/talpid-routing/src/unix/mod.rs b/talpid-routing/src/unix/mod.rs
+index 9f589edbeb..f4741a24d2 100644
+--- a/talpid-routing/src/unix/mod.rs
++++ b/talpid-routing/src/unix/mod.rs
+@@ -91,6 +91,11 @@ pub(crate) enum RouteManagerCommand {
+     Shutdown(oneshot::Sender<()>),
+     CreateRoutingRules(bool, oneshot::Sender<Result<(), PlatformError>>),
+     ClearRoutingRules(oneshot::Sender<Result<(), PlatformError>>),
++    /// Burrow: replace the rules in the reserved mesh priority range.
++    SetMeshRoutingRules(
++        Vec<talpid_types::net::mesh::MeshRoutingRule>,
++        oneshot::Sender<Result<(), PlatformError>>,
++    ),
+     NewChangeListener(oneshot::Sender<mpsc::UnboundedReceiver<CallbackMessage>>),
+     GetMtuForRoute(IpAddr, oneshot::Sender<Result<u16, PlatformError>>),
+     /// Attempt to fetch a route for the given destination with an optional firewall mark.
+@@ -345,6 +350,24 @@ impl RouteManagerHandle {
+             .map_err(Error::PlatformError)
+     }
+ 
++    /// Burrow: replace all policy-routing rules in the reserved mesh priority range
++    /// ([talpid_types::net::mesh::MESH_RULE_PRIORITIES]) with `rules`. An empty list removes
++    /// all mesh rules.
++    #[cfg(target_os = "linux")]
++    pub async fn set_mesh_routing_rules(
++        &self,
++        rules: Vec<talpid_types::net::mesh::MeshRoutingRule>,
++    ) -> Result<(), Error> {
++        let (response_tx, response_rx) = oneshot::channel();
++        self.tx
++            .unbounded_send(RouteManagerCommand::SetMeshRoutingRules(rules, response_tx))
++            .map_err(|_| Error::RouteManagerDown)?;
++        response_rx
++            .await
++            .map_err(|_| Error::ManagerChannelDown)?
++            .map_err(Error::PlatformError)
++    }
++
+     /// Listen for route changes.
+     #[cfg(target_os = "linux")]
+     pub async fn change_listener(

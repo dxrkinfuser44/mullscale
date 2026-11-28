@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Burrow"
+           Manufacturer="Burrow Contributors"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7B9E2A61-3C4F-4E2A-9B0D-1C2D3E4F5A6B"
+           Scope="perMachine"
+           Language="1033">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="BurrowAppIcon.ico" SourceFile="$(var.RepoRoot)\icons\tray-icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BurrowAppIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Burrow">
+        <Directory Id="DAEMONS_DIR" Name="daemons" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="BurrowMenuFolder" Name="Burrow" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="BurrowCoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="BurrowServiceExe" Guid="9D3F2A10-6B8C-4D7E-8F9A-0B1C2D3E4F5A">
+        <File Id="burrow_service.exe"
+              Source="$(var.CargoTargetDir)\burrow-service.exe"
+              KeyPath="yes" />
+        <ServiceInstall Id="BurrowServiceInstall"
+                        Type="ownProcess"
+                        Name="BurrowService"
+                        DisplayName="Burrow VPN Service"
+                        Description="Privileged service coordinating Mullvad VPN and Tailscale mesh routing."
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Vital="yes" />
+        <ServiceControl Id="BurrowServiceControl"
+                        Name="BurrowService"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <Component Id="BurrowCliExe" Guid="3A4B5C6D-7E8F-4901-A2B3-C4D5E6F7A8B9">
+        <File Id="burrow.exe"
+              Source="$(var.CargoTargetDir)\burrow.exe"
+              KeyPath="yes" />
+        <Environment Id="BurrowPathEnv"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+
+      <Component Id="BurrowUiExe" Guid="4B5C6D7E-8F9A-4012-B3C4-D5E6F7A8B9C0">
+        <File Id="burrow_ui.exe"
+              Source="$(var.CargoTargetDir)\burrow-ui.exe"
+              KeyPath="yes" />
+        <Shortcut Id="BurrowStartMenuShortcut"
+                  Directory="BurrowMenuFolder"
+                  Name="Burrow"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="BurrowAppIcon.ico"
+                  Advertise="yes" />
+      </Component>
+
+      <Component Id="BurrowLicenseFile" Guid="5C6D7E8F-9A0B-4123-C4D5-E6F7A8B9C0D1">
+        <File Id="LICENSE.txt"
+              Source="$(var.RepoRoot)\LICENSE"
+              Name="LICENSE.txt"
+              KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BurrowDaemonComponents" Directory="DAEMONS_DIR">
+      <Component Id="TailscaledExe" Guid="6D7E8F9A-0B1C-4234-D5E6-F7A8B9C0D1E2">
+        <File Id="tailscaled.exe"
+              Source="$(var.BundleDir)\tailscaled.exe"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="MullvadDaemonExe" Guid="7E8F9A0B-1C2D-4345-E6F7-A8B9C0D1E2F3">
+        <File Id="burrow_mullvad_daemon.exe"
+              Source="$(var.BundleDir)\burrow-mullvad-daemon.exe"
+              KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="BurrowMenuFolderCleanup" Directory="BurrowMenuFolder" Guid="8F9A0B1C-2D3E-4456-F7A8-B9C0D1E2F3A4">
+      <RemoveFolder Id="RemoveBurrowMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Burrow"
+                     Name="installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Burrow" Level="1">
+      <ComponentGroupRef Id="BurrowCoreComponents" />
+      <ComponentGroupRef Id="BurrowDaemonComponents" />
+      <ComponentRef Id="BurrowMenuFolderCleanup" />
+    </Feature>
+  </Package>
+</Wix>

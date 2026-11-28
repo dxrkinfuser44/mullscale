@@ -1,0 +1,10 @@
+# Pinned upstream revision of third_party/mullvadvpn-app (GPL-3.0).
+# Change only through the refresh workflow in patches/README.md.
+repository=https://github.com/mullvad/mullvadvpn-app.git
+tag=2026.6
+commit=c1d8b33dc849d90e639d85f24daf47b39e21956a
+tag_object=annotated
+commit_date=2026-11-13T14:58:07+01:00
+selected=2026-11-20
+selection_rule=latest stable desktop release tag (no -beta/-alpha suffix) from git ls-remote --tags
+patch_series=patches/mullvad

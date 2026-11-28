@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Burrow patch series <patches@burrow.invalid>
+Date: Fri, 20 Nov 2026 09:26:39 +1100
+Subject: [PATCH 2/8] management-interface: restrict the IPC endpoint to
+ privileged clients
+
+Upstream creates the management socket world-accessible (0o766) on Unix
+and the named pipe with an allow-everyone DACL on Windows, so any local
+user can change daemon settings. Burrow adds RPCs that open firewall
+permits (SetMeshIntegration), and its threat model requires the
+privileged Burrow service to be the only client of this daemon.
+
+- Unix: create the socket 0o600 (root). MULLVAD_MANAGEMENT_SOCKET_GROUP
+  keeps working and widens access to a single group (0o760).
+- Windows: use the default named-pipe DACL (LocalSystem/Administrators
+  full control, Everyone read-only), which prevents unprivileged clients
+  from issuing requests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-management-interface/src/lib.rs | 30 ++++++++++++-------------
+ 1 file changed, 15 insertions(+), 15 deletions(-)
+
+diff --git a/mullvad-management-interface/src/lib.rs b/mullvad-management-interface/src/lib.rs
+index 7050036555..e25bf433eb 100644
+--- a/mullvad-management-interface/src/lib.rs
++++ b/mullvad-management-interface/src/lib.rs
+@@ -211,22 +211,22 @@ pub fn spawn_rpc_server(
+ fn create_endpoint(rpc_socket_path: PathBuf) -> Result<IpcEndpoint, Error> {
+     let endpoint = IpcEndpoint::new(rpc_socket_path, tipsy::OnConflict::Error)
+         .map_err(Error::StartServerError)?;
++    // Burrow: the management interface is only meant for the privileged Burrow service, which is
++    // the single client of this daemon. Unprivileged frontends talk to that service instead, so
++    // the endpoint is never opened up to every local user.
++    //
++    // Unix: root only (`0o600`). `MULLVAD_MANAGEMENT_SOCKET_GROUP` may still widen access to one
++    // group (`0o760`) after the socket has been created, see `spawn_rpc_server`.
+     #[cfg(unix)]
+-    if MULLVAD_MANAGEMENT_SOCKET_GROUP.is_some() {
+-        // Explicitly start with strict permissions (`0o600`, root) before applying less restrictive
+-        // permissions.
+-        let attr = tipsy::SecurityAttributes::empty()
+-            .mode(0o600)
+-            .map_err(Error::PermissionsError)?;
+-        return Ok(endpoint.security_attributes(attr));
+-    }
+-    let endpoint = endpoint.security_attributes(
+-        tipsy::SecurityAttributes::allow_everyone_create()
+-            .map_err(Error::SecurityAttributes)?
+-            .mode(0o766)
+-            .map_err(Error::SecurityAttributes)?,
+-    );
+-    Ok(endpoint)
++    let attr = tipsy::SecurityAttributes::empty()
++        .mode(0o600)
++        .map_err(Error::PermissionsError)?;
++    // Windows: the default named pipe DACL grants full control to LocalSystem, Administrators and
++    // the creator owner, and read-only access to Everyone. Read-only clients cannot issue
++    // requests.
++    #[cfg(windows)]
++    let attr = tipsy::SecurityAttributes::empty();
++    Ok(endpoint.security_attributes(attr))
+ }
+ 
+ #[derive(Debug)]

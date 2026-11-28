@@ -1,0 +1,24 @@
+# cargo-deb metadata snippet for crates/burrow-service/Cargo.toml (merge into [package.metadata.deb] when packaging with cargo-deb).
+# Note: Run scripts/ci/verify-checksums.sh before `cargo deb --locked` so bundled daemons in target/bundle/<target>/ are verified.
+
+[package.metadata.deb]
+name = "burrow"
+maintainer = "Burrow Maintainers <maintainers@burrow.example>"
+copyright = "2026, Burrow Contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """
+Burrow coordinates a lightly patched Mullvad VPN daemon and an unmodified
+tailscaled daemon through a privileged service (burrow-service), keeping
+mesh underlay traffic inside the Mullvad tunnel in Shielded mesh mode."""
+section = "net"
+priority = "optional"
+depends = "$auto, iproute2, nftables, systemd"
+systemd-units = { unit-name = "burrow-service", unit-scripts = "../../packaging/systemd", enable = true }
+assets = [
+    ["target/release/burrow-service", "usr/bin/burrow-service", "755"],
+    ["target/release/burrow", "usr/bin/burrow", "755"],
+    ["target/release/burrow-ui", "usr/bin/burrow-ui", "755"],
+    ["target/bundle/x86_64-unknown-linux-gnu/tailscaled", "usr/lib/burrow/tailscaled", "755"],
+    ["target/bundle/x86_64-unknown-linux-gnu/burrow-mullvad-daemon", "usr/lib/burrow/burrow-mullvad-daemon", "755"],
+    ["packaging/systemd/burrow-service.service", "lib/systemd/system/burrow-service.service", "644"],
+]
