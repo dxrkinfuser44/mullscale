@@ -36,6 +36,7 @@ SOCK="$RUN/burrow.sock"
 CLI_SHARED=/usr/local/bin/burrow-e2e-cli
 mkdir -p "$OUT"
 LOG="$OUT/service.log"
+: >"$LOG"
 FAILS=0 PASSES=0
 SVC_PID=""
 LISTENER_PID=""
@@ -119,6 +120,8 @@ wire_count() {
   in_ns sh -c 'echo x | timeout 2 nc -u -w1 192.0.2.1 51820' >/dev/null 2>&1
   sleep 1
   kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+  # A capture that never ran must not read as "0 packets".
+  if [[ ! -s "$cap" ]] || ! tcpdump -n -r "$cap" >/dev/null 2>&1; then echo "no-capture"; return; fi
   apis=$(printf '%s\n%s\n' "$apis" "$(api_endpoint)" | sort -u | grep . || true)
   local permitted="" a
   for a in $apis; do permitted="$permitted and not (dst host $a and tcp dst port 443)"; done
@@ -127,14 +130,25 @@ wire_count() {
 }
 
 start_service() {
-  in_ns env BURROW_LOG=info "$SERVICE" --socket "$SOCK" --state-dir "$STATE" --run-dir "$RUN" \
-    --mullvad-bin "$DAEMON" --tailscaled-bin "$TAILSCALED" --no-network-watch >>"$LOG" 2>&1 &
+  # Not through the in_ns function: `$!` would then be a bash subshell.
+  # `ip netns exec` and `env` both exec, so `$!` is burrow-service itself.
+  ip netns exec "$NS" env BURROW_LOG=info "$SERVICE" --socket "$SOCK" --state-dir "$STATE" \
+    --run-dir "$RUN" --mullvad-bin "$DAEMON" --tailscaled-bin "$TAILSCALED" --no-network-watch \
+    >>"$LOG" 2>&1 &
   SVC_PID=$!
-  wait_for 60 b status
+  wait_for 60 b status || return 1
+  # The answering service must be the one just started (not a survivor).
+  [[ "$(readlink "/proc/$SVC_PID/exe")" == "$(readlink -f "$SERVICE")" ]]
 }
+service_alive() { kill -0 "$SVC_PID" 2>/dev/null; }
+# Gone: no process, or only an unreaped zombie (kill -0 succeeds on those).
+gone() { [[ ! -e "/proc/$1" ]] || [[ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" == Z ]]; }
 
 # --- setup --------------------------------------------------------------------
 check sanity-open "client reaches the uplink before Burrow runs" wait_for 15 open_all
+# Positive control: the same capture sees client traffic when nothing blocks.
+n=$(wire_count control)
+check capture-positive-control "wire capture sees client packets before Burrow runs (got $n)" bash -c "[[ '$n' =~ ^[0-9]+$ ]] && [ '$n' -gt 0 ]"
 getent group burrow >/dev/null || groupadd burrow
 id e2e-op >/dev/null 2>&1 || useradd -M -G burrow e2e-op
 id e2e-other >/dev/null 2>&1 || useradd -M e2e-other
@@ -149,7 +163,7 @@ check daemon-supervised "service started the patched daemon" test -n "$(daemon_p
 check boot-blocks "fresh boot (Mode A, lockdown on) blocks v4/TCP/v6" wait_for 20 blocked_all
 check product-neutral-table "daemon firewall is table inet burrow_vpnd" table_present
 n=$(wire_count boot)
-check boot-wire-silent "0 client packets on the wire while blocked (got $n)" test "$n" -eq 0
+check boot-wire-silent "0 client packets on the wire while blocked (got $n)" test "$n" = 0
 check tailnet-up-refused "tailnet up refused before the policy is verified" bash -c "! BURROW_SOCKET=$SOCK $CLI tailnet up >/dev/null 2>&1"
 out=$(b mode set B --confirm-weaker 2>&1); rc=$?
 check mode-b-refused "mode B refused as unsupported (exit $rc): $out" test "$rc" -ne 0
@@ -179,7 +193,7 @@ check no-account-blocks "traffic blocked while trying to connect" blocked_all
 check mesh-rules-applied "mesh routing rules 5200-5203 installed" wait_for 10 mesh_rules_v4
 in_ns ip rule >"$OUT/ip-rule-connecting.txt"; in_ns ip -6 rule >"$OUT/ip6-rule-connecting.txt" 2>&1
 n=$(wire_count connecting)
-check connecting-wire-silent "0 client packets on the wire while connecting, apart from the daemon's API endpoint(s) $(cat "$OUT/connecting.api-endpoints") on 443 (got $n)" test "$n" -eq 0
+check connecting-wire-silent "0 client packets on the wire while connecting, apart from the daemon's API endpoint(s) $(cat "$OUT/connecting.api-endpoints") on 443 (got $n)" test "$n" = 0
 b disconnect >/dev/null 2>&1
 check mesh-rules-withdrawn "mesh rules withdrawn on disconnect" wait_for 10 no_mesh_rules
 check disconnected-still-locked "still blocked after disconnect (lockdown on)" blocked_all
@@ -202,16 +216,24 @@ check daemon-kill-table-stays "firewall table survives SIGKILL of the daemon" ta
 check daemon-kill-still-blocked "traffic blocked while the daemon is down" blocked_all
 check daemon-restarted "service restarts the daemon" wait_for 30 bash -c "[ -n \"\$(grep -o 'VPN daemon started pid=[0-9]*' $LOG | tail -1 | cut -d= -f2)\" ] && [ \"\$(grep -o 'VPN daemon started pid=[0-9]*' $LOG | tail -1 | cut -d= -f2)\" != $old ]"
 check service-answers-after-restart "service still answers" wait_for 15 b status
-kill -9 "$SVC_PID" "$(daemon_pid)" 2>/dev/null
+svc=$SVC_PID; dmn=$(daemon_pid)
+kill -9 "$svc" "$dmn" 2>/dev/null
 SVC_PID=""
 sleep 0.5
+wait "$svc" 2>/dev/null
+check all-killed-really-dead "service ($svc) and daemon ($dmn) are both gone" bash -c "$(declare -f gone); gone $svc && gone $dmn"
 check all-killed-table-stays "firewall table survives SIGKILL of service and daemon" table_present
 check all-killed-still-blocked "traffic blocked with nothing running" blocked_all
-check service-restarts-clean "service comes back after a crash" start_service
+check service-restarts-clean "a new service process starts and answers after the crash" start_service
+check after-crash-new-daemon "the new service started a new daemon" wait_for 30 bash -c "[ \"\$(grep -o 'VPN daemon started pid=[0-9]*' $LOG | tail -1 | cut -d= -f2)\" != $dmn ]"
 check after-crash-blocked "still blocked after the restart" blocked_all
-kill -TERM "$SVC_PID"; for _ in $(seq 20); do kill -0 "$SVC_PID" 2>/dev/null || break; sleep 0.5; done
-check sigterm-exits "SIGTERM: service exits" bash -c "! kill -0 $SVC_PID 2>/dev/null"
+svc=$SVC_PID; dmn=$(daemon_pid)
+kill -TERM "$svc"
+for _ in $(seq 40); do gone "$svc" && break; sleep 0.5; done
 SVC_PID=""
+check sigterm-received "service logged its SIGTERM shutdown" grep -q "shutting down: stopping tailscaled and holding the VPN daemon blocked" "$LOG"
+wait "$svc" 2>/dev/null
+check sigterm-exits "SIGTERM: service ($svc) exited" gone "$svc"
 check sigterm-table-stays "SIGTERM: firewall persists after exit" table_present
 check sigterm-still-blocked "SIGTERM: machine stays blocked" blocked_all
 

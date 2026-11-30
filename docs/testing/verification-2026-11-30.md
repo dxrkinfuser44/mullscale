@@ -28,8 +28,13 @@ burrow-service / burrow CLI from the workspace.
 | Mesh routing rules (5200–5203) installed while connecting, withdrawn on disconnect | **failed, fixed by patch 0015** (IPv6 rule → EAFNOSUPPORT on IPv6-less kernels), pass after |
 | Fresh boot blocks; Mode C + `lockdown off` actually unblocks; `lockdown on` re-blocks | **failed** (boot hold kept the daemon locked while status said "lockdown off"), **fixed in burrow-service**, pass after |
 
-These checks are now automated in `tests/linux/ci/e2e.sh` (38 checks,
+These checks are now automated in `tests/linux/ci/e2e.sh` (42 checks,
 run by `.github/workflows/leak-tests.yml` on Ubuntu with IPv6 as well).
+An independent review found that an earlier version killed a wrapper
+subshell instead of burrow-service, so its crash/SIGTERM checks were
+vacuous; the suite now starts the service so `$!` is the service, asserts
+the killed processes are gone, confirms SIGTERM from the service's own log,
+and has a positive control proving the wire capture sees client traffic.
 On the wire, the only client flow while blocked or connecting without a
 tunnel is the daemon's own API endpoint (root, TCP/443), which its firewall
 permits deliberately so it can log in.
@@ -66,7 +71,7 @@ first 20 s focused it used 48–57 % vs 0.9 % now. First frame: median
 patched daemon (winfw, mullvad-setup), fetches tailscaled, builds the MSI
 (CI-only `-AllowUnreviewedForCiTest`), installs it, exercises the service,
 installs stock Mullvad VPN 2026.6 (signature checked) and Tailscale 1.104.5
-(digest checked) next to it, then uninstalls Burrow. Final run 46509246691:
+(digest checked) next to it, then uninstalls Burrow. Run 46517791246 (commit 76a870b):
 **101 checks passed, 0 failed.** Highlights:
 
 * MSI: files, services (LocalSystem, manual, not started by the installer),
@@ -108,3 +113,16 @@ traffic, tailscaled under supervision while protected, device lease L1–L3).
 `url` to 2.5.9 (RUSTSEC-2026-0592) and `rustix` to 1.1.6
 (RUSTSEC-2026-0486), and a crate-scoped NCSA exception for `libfuzzer-sys`
 (pulled in by GPUI).
+
+## Known limitations found in review
+
+* Patch 0015 skips IPv6 mesh rules only on `EAFNOSUPPORT`. If IPv6 is a
+  module that loads *after* the rules were applied, the IPv6 rule stays
+  missing until the next re-apply (connect, mode change or restart).
+* Patch 0016 removes the trigger (an absent permitted client) but not the
+  upstream behaviour behind it: any WinFw failure to resolve a permitted
+  client still rejects the whole policy, blocking one included. Burrow now
+  reports that state as unprotected instead of blocked.
+* `fail_closed` in `burrow --json status` is true only for protection
+  Blocked; while "connecting" without a tunnel traffic is blocked but the
+  field reads false (understated, not unsafe).

@@ -105,6 +105,14 @@ function Test-Tcp([string]$HostName = '1.1.1.1', [int]$Port = 443, [int]$Timeout
 
 function Test-Online { (Test-Tcp '1.1.1.1') -and (Test-Tcp 'github.com') }
 
+# A UDP probe next to the TCP one: a DNS query straight to 1.1.1.1:53.
+function Test-Dns {
+    try {
+        $null = Resolve-DnsName -Name 'example.com' -Server '1.1.1.1' -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop
+        return $true
+    } catch { return $false }
+}
+
 function Get-Svc([string]$Name) {
     Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
 }
@@ -283,6 +291,7 @@ switch ($Phase) {
         Start-Service burrow-service
         Check 'cli-status' (Wait-Until { (Burrow status).Code -eq 0 } 40) 'burrow status exit 0 against the installed service'
         Check 'boot-fail-closed-blocks-traffic' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 15) 'fresh install boots blocking: TCP 1.1.1.1:443 refused'
+        Check 'boot-fail-closed-blocks-dns' (-not (Test-Dns)) 'fresh install boots blocking: UDP DNS to 1.1.1.1:53 gets no answer'
         $bootStatus = (Burrow status).Out
         $r = Burrow mode set C '--confirm-weaker'
         $r2 = Burrow lockdown off '--confirm-weaker'
@@ -326,6 +335,7 @@ switch ($Phase) {
 
     'Block' {
         Check 'online-before' (Test-Online) 'online before the block tests'
+        Check 'dns-probe-positive-control' (Test-Dns) 'the UDP DNS probe answers while nothing blocks'
         # Each block window stays well under GitHub's ~90 s offline limit.
         # 1. Connect without an account: must fail closed.
         Register-Unblock 45
@@ -336,6 +346,7 @@ switch ($Phase) {
             # anything that claims the tunnel is up or the guard is off.
             $blocked = Wait-Until { $s = Get-Status; $s -and $s.state -in 'blocked', 'connecting' } 20
             $offline = Wait-Until { -not (Test-Tcp '1.1.1.1') } 10
+            $dnsBlocked = -not (Test-Dns)
             $s = Get-Status
             $human = (Burrow status).Out
             $wfp = Get-Wfp 'no-account-connect'
@@ -346,6 +357,7 @@ switch ($Phase) {
         $s | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir 'status-no-account-connect.json')
         Check 'no-account-connect-not-connected' $blocked "state=$($s.state) fail_closed=$($s.fail_closed) | $($human -replace "`n", ' / ')"
         Check 'no-account-connect-traffic-blocked' $offline 'TCP 1.1.1.1:443 blocked while fail-closed'
+        Check 'no-account-connect-dns-blocked' $dnsBlocked 'UDP DNS to 1.1.1.1:53 blocked while fail-closed'
         Check 'no-account-connect-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
         Check 'no-account-connect-no-stock-filters' ($wfp.StockFilters.Count -eq 0) "$($wfp.StockFilters.Count) filters under stock Mullvad provider"
         Check 'no-account-tailnetd-not-running' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not started while blocked'
@@ -360,6 +372,7 @@ switch ($Phase) {
             $r = Burrow lockdown on
             $st = (Burrow lockdown status).Out
             $offline = Wait-Until { -not (Test-Tcp '1.1.1.1') } 10
+            $dnsBlocked = -not (Test-Dns)
             $wfp = Get-Wfp 'lockdown-on'
             $refused = Burrow lockdown off '--confirm-weaker'
             $rc = Burrow mode set C '--confirm-weaker'
@@ -369,6 +382,7 @@ switch ($Phase) {
         Check 'lockdown-on' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
         Check 'lockdown-status-on' ($st -match 'lockdown on') 'burrow lockdown status reports on'
         Check 'lockdown-blocks-traffic' $offline 'TCP 1.1.1.1:443 blocked with lockdown on'
+        Check 'lockdown-blocks-dns' $dnsBlocked 'UDP DNS to 1.1.1.1:53 blocked with lockdown on'
         Check 'lockdown-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
         Check 'lockdown-no-stock-filters' ($wfp.StockFilters.Count -eq 0) 'nothing under the stock provider'
         # Contract (docs/testing/cli-contract.md): lockdown off is refused in Mode A.
