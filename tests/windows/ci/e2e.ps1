@@ -398,7 +398,7 @@ switch ($Phase) {
         $sSub = @($wfp.SubLayers | Where-Object { $StockProviders -contains $_.Provider } | ForEach-Object Key)
         Note "sublayers burrow=[$($bSub -join ',')] stock=[$($sSub -join ',')]"
         Check 'wfp-sublayers-disjoint' (@($bSub | Where-Object { $sSub -contains $_ }).Count -eq 0) 'no sublayer key shared between Burrow and stock Mullvad'
-        Check 'wfp-providers-distinct' (@($wfp.Providers | Where-Object { $BurrowProviders -contains $_.Key -and $StockProviders -contains $_.Key }).Count -eq 0 -and ($BurrowProviders | Where-Object { $StockProviders -contains $_ }).Count -eq 0) 'Burrow and stock provider keys differ'
+        Check 'wfp-providers-distinct' (@($wfp.Providers | Where-Object { $BurrowProviders -contains $_.Key -and $StockProviders -contains $_.Key }).Count -eq 0 -and @($BurrowProviders | Where-Object { $StockProviders -contains $_ }).Count -eq 0) 'Burrow and stock provider keys differ'
         $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Sort-Object Name)
         $adapters | Format-Table -AutoSize Name, InterfaceDescription, Status, InterfaceGuid | Out-String -Width 250 | Set-Content -LiteralPath (Join-Path $OutDir 'adapters-stock-installed.txt')
         Note "adapters: $(($adapters | ForEach-Object { "$($_.Name) [$($_.InterfaceDescription)]" }) -join '; ')"
