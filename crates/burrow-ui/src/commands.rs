@@ -46,7 +46,9 @@ pub const REASON_NO_CLEAR_IN_D: &str =
     "Mode D always uses an exit node. Leaving Mode D is a mode change.";
 
 /// Every mutating or RPC-backed UI command.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is written by hand so device ids never reach logs or panics.
+#[derive(Clone, PartialEq)]
 pub enum UiCommand {
     RefreshAll,
     StartConnection {
@@ -128,6 +130,136 @@ pub enum UiCommand {
         device_name: String,
         acknowledged: bool,
     },
+}
+
+/// Placeholder printed instead of a device id.
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for UiCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::StartConnection {
+                mode,
+                confirm_weaker,
+            } => f
+                .debug_struct("StartConnection")
+                .field("mode", mode)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::StopConnection => f.write_str("StopConnection"),
+            Self::Reconnect => f.write_str("Reconnect"),
+            Self::SetRoutingMode {
+                mode,
+                confirm_weaker,
+            } => f
+                .debug_struct("SetRoutingMode")
+                .field("mode", mode)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::SetLocation { location } => f
+                .debug_struct("SetLocation")
+                .field("location", location)
+                .finish(),
+            Self::TailnetUp {
+                accept_routes,
+                shields_up,
+            } => f
+                .debug_struct("TailnetUp")
+                .field("accept_routes", accept_routes)
+                .field("shields_up", shields_up)
+                .finish(),
+            Self::TailnetDown => f.write_str("TailnetDown"),
+            Self::SetExitNode {
+                peer_id,
+                allow_lan_access,
+            } => f
+                .debug_struct("SetExitNode")
+                .field("peer_id", peer_id)
+                .field("allow_lan_access", allow_lan_access)
+                .finish(),
+            Self::UpdateSettings {
+                settings,
+                update_mask,
+                confirm_weaker,
+            } => f
+                .debug_struct("UpdateSettings")
+                .field("settings", settings)
+                .field("update_mask", update_mask)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::CreateNetworkProfile { profile } => f
+                .debug_struct("CreateNetworkProfile")
+                .field("profile", profile)
+                .finish(),
+            Self::UpdateNetworkProfile { profile } => f
+                .debug_struct("UpdateNetworkProfile")
+                .field("profile", profile)
+                .finish(),
+            Self::DeleteNetworkProfile { id } => f
+                .debug_struct("DeleteNetworkProfile")
+                .field("id", id)
+                .finish(),
+            Self::SaveSplitTunnelRule {
+                replace_rule_id,
+                rule,
+                existing,
+            } => f
+                .debug_struct("SaveSplitTunnelRule")
+                .field("replace_rule_id", replace_rule_id)
+                .field("rule", rule)
+                .field("existing", existing)
+                .finish(),
+            Self::DeleteSplitTunnelRule { rule_id } => f
+                .debug_struct("DeleteSplitTunnelRule")
+                .field("rule_id", rule_id)
+                .finish(),
+            Self::InspectPath {
+                destination_ip,
+                executable,
+            } => f
+                .debug_struct("InspectPath")
+                .field("destination_ip", destination_ip)
+                .field("executable", executable)
+                .finish(),
+            Self::RunLeakCheck => f.write_str("RunLeakCheck"),
+            Self::ExportDiagnostics {
+                include_ip_addresses,
+                include_ssids,
+                include_hostnames,
+            } => f
+                .debug_struct("ExportDiagnostics")
+                .field("include_ip_addresses", include_ip_addresses)
+                .field("include_ssids", include_ssids)
+                .field("include_hostnames", include_hostnames)
+                .finish(),
+            Self::RefreshDeviceShare => f.write_str("RefreshDeviceShare"),
+            Self::AdoptInstalledDevice { acknowledged } => f
+                .debug_struct("AdoptInstalledDevice")
+                .field("acknowledged", acknowledged)
+                .finish(),
+            Self::TakeoverDeviceShare {
+                expected_device_id: _,
+                device_name,
+                acknowledged,
+            } => f
+                .debug_struct("TakeoverDeviceShare")
+                .field("expected_device_id", &format_args!("{REDACTED}"))
+                .field("device_name", device_name)
+                .field("acknowledged", acknowledged)
+                .finish(),
+            Self::LeaveDeviceShare {
+                expected_device_id: _,
+                device_name,
+                acknowledged,
+            } => f
+                .debug_struct("LeaveDeviceShare")
+                .field("expected_device_id", &format_args!("{REDACTED}"))
+                .field("device_name", device_name)
+                .field("acknowledged", acknowledged)
+                .finish(),
+        }
+    }
 }
 
 impl UiCommand {
@@ -1010,5 +1142,35 @@ mod tests {
         assert!(
             CommandGate::prepare(UiCommand::UpdateNetworkProfile { profile: stored }, &c).is_ok()
         );
+    }
+
+    #[test]
+    fn debug_redacts_device_ids() {
+        let id = "dev-1234-secret";
+        for cmd in [
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id: id.into(),
+                device_name: "Quick Otter".into(),
+                acknowledged: false,
+            },
+            UiCommand::LeaveDeviceShare {
+                expected_device_id: id.into(),
+                device_name: "Quick Otter".into(),
+                acknowledged: true,
+            },
+        ] {
+            let text = format!("{cmd:?}");
+            assert!(!text.contains(id), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(text.contains("Quick Otter"), "{text}");
+            let pretty = format!("{cmd:#?}");
+            assert!(!pretty.contains(id), "{pretty}");
+            let dialog = format!(
+                "{:?}",
+                ConfirmWeakerDialog::takeover_device(id.into(), "Quick Otter".into())
+            );
+            assert!(!dialog.contains(id), "{dialog}");
+        }
+        assert_eq!(format!("{:?}", UiCommand::RefreshAll), "RefreshAll");
     }
 }

@@ -59,8 +59,58 @@ redacted_debug!(
     LoginAccountRequest,
     TailnetUpRequest,
     ExportDeviceShareResponse,
-    ImportDeviceShareRequest
+    ImportDeviceShareRequest,
+    AdoptDeviceRequest
 );
+
+/// Printed instead of a device id.
+const REDACTED_ID: &str = "<redacted>";
+
+impl std::fmt::Debug for v1::AccountStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountStatus")
+            .field("state", &self.state)
+            .field("device_name", &self.device_name)
+            .field("device_id", &format_args!("{REDACTED_ID}"))
+            .field("expiry", &self.expiry)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::DeviceShareStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceShareStatus")
+            .field("state", &self.state)
+            .field("device_name", &self.device_name)
+            .field("device_id", &format_args!("{REDACTED_ID}"))
+            .field("key_generation", &self.key_generation)
+            .field("bound_factors", &self.bound_factors)
+            .field("guidance", &self.guidance)
+            .field("lease", &self.lease)
+            .field("recent_takeovers", &self.recent_takeovers)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::TakeoverDeviceShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoverDeviceShareRequest")
+            .field("expected_device_id", &format_args!("{REDACTED_ID}"))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::LeaveDeviceShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaveDeviceShareRequest")
+            .field(
+                "remove_device_from_account",
+                &self.remove_device_from_account,
+            )
+            .field("expected_device_id", &format_args!("{REDACTED_ID}"))
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -85,7 +135,35 @@ mod tests {
             account_number: secret.into(),
             ..Default::default()
         };
+        let adopt = v1::AdoptDeviceRequest {
+            account_number: secret.into(),
+            device_id: secret.into(),
+            ..Default::default()
+        };
+        let account = v1::AccountStatus {
+            device_id: secret.into(),
+            device_name: "Quick Otter".into(),
+            ..Default::default()
+        };
+        let share = v1::DeviceShareStatus {
+            device_id: secret.into(),
+            device_name: "Quick Otter".into(),
+            ..Default::default()
+        };
+        let takeover = v1::TakeoverDeviceShareRequest {
+            expected_device_id: secret.into(),
+        };
+        let leave = v1::LeaveDeviceShareRequest {
+            expected_device_id: secret.into(),
+            ..Default::default()
+        };
+        assert!(format!("{share:?}").contains("Quick Otter"));
         for text in [
+            format!("{adopt:?}"),
+            format!("{account:?}"),
+            format!("{share:#?}"),
+            format!("{takeover:?}"),
+            format!("{leave:?}"),
             format!("{login:?}"),
             format!("{up:?}"),
             format!("{export:?}"),
