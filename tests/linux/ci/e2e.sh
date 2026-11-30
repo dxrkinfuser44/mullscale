@@ -106,10 +106,10 @@ api_endpoint() {
 # Counts client-originated packets on the wire (uplink side), excluding ARP,
 # IPv6 neighbour discovery and the permitted API endpoint, while probes run.
 wire_count() {
-  local cap="$OUT/$1.pcap" api filter
-  api=$(api_endpoint)
+  local cap="$OUT/$1.pcap" filter apis
+  # The daemon rotates its API address, so collect it before and after.
+  apis=$(api_endpoint)
   filter='(src host 192.0.2.2 or src host 2001:db8:1::2) and not arp and not (icmp6 and ip6[40] >= 133 and ip6[40] <= 137)'
-  [[ -n "$api" ]] && filter="$filter and not (dst host $api and tcp dst port 443)"
   ip netns exec "$UL" timeout 12 tcpdump -i e2e-lan -n -U -w "$cap" "$filter" \
     >/dev/null 2>&1 &
   local tp=$!
@@ -119,7 +119,11 @@ wire_count() {
   in_ns sh -c 'echo x | timeout 2 nc -u -w1 192.0.2.1 51820' >/dev/null 2>&1
   sleep 1
   kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
-  tcpdump -n -r "$cap" 2>/dev/null | wc -l
+  apis=$(printf '%s\n%s\n' "$apis" "$(api_endpoint)" | sort -u | grep . || true)
+  local permitted="" a
+  for a in $apis; do permitted="$permitted and not (dst host $a and tcp dst port 443)"; done
+  echo "$apis" | tr '\n' ' ' >"$OUT/$1.api-endpoints"
+  tcpdump -n -r "$cap" "ip or ip6 $permitted" 2>/dev/null | wc -l
 }
 
 start_service() {
@@ -130,7 +134,7 @@ start_service() {
 }
 
 # --- setup --------------------------------------------------------------------
-check sanity-open "client reaches the uplink before Burrow runs" open_all
+check sanity-open "client reaches the uplink before Burrow runs" wait_for 15 open_all
 getent group burrow >/dev/null || groupadd burrow
 id e2e-op >/dev/null 2>&1 || useradd -M -G burrow e2e-op
 id e2e-other >/dev/null 2>&1 || useradd -M e2e-other
@@ -175,7 +179,7 @@ check no-account-blocks "traffic blocked while trying to connect" blocked_all
 check mesh-rules-applied "mesh routing rules 5200-5203 installed" wait_for 10 mesh_rules_v4
 in_ns ip rule >"$OUT/ip-rule-connecting.txt"; in_ns ip -6 rule >"$OUT/ip6-rule-connecting.txt" 2>&1
 n=$(wire_count connecting)
-check connecting-wire-silent "0 client packets on the wire while connecting, apart from the daemon's API endpoint $(api_endpoint):443 (got $n)" test "$n" -eq 0
+check connecting-wire-silent "0 client packets on the wire while connecting, apart from the daemon's API endpoint(s) $(cat "$OUT/connecting.api-endpoints") on 443 (got $n)" test "$n" -eq 0
 b disconnect >/dev/null 2>&1
 check mesh-rules-withdrawn "mesh rules withdrawn on disconnect" wait_for 10 no_mesh_rules
 check disconnected-still-locked "still blocked after disconnect (lockdown on)" blocked_all
