@@ -11,6 +11,7 @@
 //! URLs, node keys); they are parsed into bounded domain types here and
 //! never logged raw.
 
+pub mod installed;
 pub mod localapi;
 #[cfg(target_os = "linux")]
 pub mod supervisor;

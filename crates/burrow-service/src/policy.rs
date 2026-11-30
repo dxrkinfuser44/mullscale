@@ -15,6 +15,7 @@ use ipnet::IpNet;
 use serde_json::Value;
 
 use crate::mullvad::{BoxFut, MeshConfig, MeshStatus, TunnelInfo, TunnelKind};
+use crate::settings::MeshTarget;
 
 /// Mesh policy priorities reserved by the patched daemon
 /// (`talpid_types::net::mesh::MESH_RULE_PRIORITY_*`).
@@ -62,6 +63,8 @@ pub const PRIO_TUNNEL: u64 = 32765;
 pub struct PolicyParams {
     /// Tailnet interface.
     pub interface: String,
+    /// Whose tailscaled the permits are for.
+    pub target: MeshTarget,
 }
 
 /// How far the two-phase apply has got.
@@ -80,6 +83,28 @@ pub enum Permits {
 /// guard-only.
 pub const fn mode_has_permits(mode: RoutingMode) -> bool {
     matches!(mode, RoutingMode::A | RoutingMode::B)
+}
+
+/// Why `mode` cannot be offered while the installed Tailscale app is the
+/// mesh target, if it cannot. Modes C and D would have to change that app's
+/// preferences (advertise or select an exit node), which Burrow never does.
+/// Everything else is decided by [`burrow_core::backend::mode_availability`].
+pub const fn installed_target_refusal(
+    mode: RoutingMode,
+    target: MeshTarget,
+) -> Option<&'static str> {
+    if !matches!(target, MeshTarget::Installed) {
+        return None;
+    }
+    match mode {
+        RoutingMode::C => Some(
+            "Mode C is not available with the installed Tailscale app as mesh target: advertising an exit node would change that app's settings, which Burrow never does. Use Mode A, or switch the mesh target to Burrow.",
+        ),
+        RoutingMode::D => Some(
+            "Mode D is not available with the installed Tailscale app as mesh target: selecting an exit node would change that app's settings, which Burrow never does. Use Mode A, or switch the mesh target to Burrow.",
+        ),
+        RoutingMode::A | RoutingMode::B => None,
+    }
 }
 
 /// The mesh-integration request for `mode`. Every mode that runs tailscaled
@@ -104,6 +129,7 @@ pub fn mesh_config_for(mode: RoutingMode, params: &PolicyParams, permits: Permit
         underlay_fwmask: DEFAULT_UNDERLAY_FWMASK,
         tailnet_route_table: DEFAULT_TAILNET_TABLE,
         underlay_via_tunnel: true,
+        interface_luid: 0,
     }
 }
 
@@ -229,6 +255,51 @@ pub trait LiveVerifier: Send + Sync + 'static {
     /// such interface. An `Err` means "unknown" and must be treated as a
     /// failure.
     fn interface_index<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<Option<u32>, String>>;
+
+    /// Windows LUID of network interface `name`, `None` if there is no such
+    /// interface or the platform has no LUIDs. An `Err` means "unknown".
+    fn interface_luid<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<Option<u64>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Installed-Tailscale target: the daemon-reported permit must be bound to
+/// the LUID of the installed app's adapter as it is now (not merely to the
+/// LUID Burrow asked for earlier).
+pub fn permit_target_check(
+    adapter: &str,
+    reported: Result<Option<&MeshConfig>, String>,
+    live_luid: Result<Option<u64>, String>,
+) -> CheckResult {
+    const NAME: &str = "mesh_permit_target";
+    let reported = match reported {
+        Err(e) => return CheckResult::fail(NAME, e),
+        Ok(None) => return CheckResult::fail(NAME, "the VPN daemon reports no mesh policy"),
+        Ok(Some(c)) => c,
+    };
+    match live_luid {
+        Err(e) => CheckResult::fail(NAME, e),
+        Ok(None) => CheckResult::fail(NAME, format!("no adapter named {adapter}")),
+        Ok(Some(0)) => CheckResult::fail(NAME, format!("{adapter} has no LUID")),
+        Ok(Some(live)) if reported.interface_name != adapter => CheckResult::fail(
+            NAME,
+            format!(
+                "permits are for {:?}, not the installed adapter {adapter} ({live:#x})",
+                reported.interface_name
+            ),
+        ),
+        Ok(Some(live)) if reported.interface_luid != live => CheckResult::fail(
+            NAME,
+            format!(
+                "permits target LUID {:#x}, the installed adapter {adapter} is {live:#x}",
+                reported.interface_luid
+            ),
+        ),
+        Ok(Some(live)) => CheckResult::pass(
+            NAME,
+            format!("permits target the installed adapter {adapter} ({live:#x})"),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +968,7 @@ mod tests {
     fn params() -> PolicyParams {
         PolicyParams {
             interface: "tailscale0".into(),
+            target: MeshTarget::Burrow,
         }
     }
 
@@ -999,6 +1071,43 @@ mod tests {
         }
         assert!(!mode_has_permits(RoutingMode::C));
         assert!(!mode_has_permits(RoutingMode::D));
+    }
+
+    #[test]
+    fn burrow_target_adds_no_refusals() {
+        for m in RoutingMode::ALL {
+            assert!(installed_target_refusal(m, MeshTarget::Burrow).is_none());
+        }
+    }
+
+    #[test]
+    fn permit_target_must_be_the_live_installed_adapter() {
+        let mut c = mesh_config_for(RoutingMode::A, &params(), Permits::Interface);
+        c.interface_name = "Tailscale".into();
+        c.interface_luid = 0x42;
+        let ok = permit_target_check("Tailscale", Ok(Some(&c)), Ok(Some(0x42)));
+        assert!(ok.passed, "{ok:?}");
+        // Adapter re-created with a new LUID: the stored permit is stale.
+        assert!(!permit_target_check("Tailscale", Ok(Some(&c)), Ok(Some(0x43))).passed);
+        assert!(!permit_target_check("Tailscale", Ok(Some(&c)), Ok(None)).passed);
+        assert!(!permit_target_check("Tailscale", Ok(Some(&c)), Ok(Some(0))).passed);
+        assert!(!permit_target_check("Tailscale", Ok(Some(&c)), Err("x".into())).passed);
+        assert!(!permit_target_check("Tailscale", Ok(None), Ok(Some(0x42))).passed);
+        assert!(!permit_target_check("Tailscale", Err("x".into()), Ok(Some(0x42))).passed);
+        let mut other = c.clone();
+        other.interface_name = "BurrowTailnet".into();
+        assert!(!permit_target_check("Tailscale", Ok(Some(&other)), Ok(Some(0x42))).passed);
+    }
+
+    #[test]
+    fn installed_target_refuses_modes_that_change_its_prefs() {
+        let t = MeshTarget::Installed;
+        assert!(installed_target_refusal(RoutingMode::A, t).is_none());
+        assert!(installed_target_refusal(RoutingMode::B, t).is_none());
+        for m in [RoutingMode::C, RoutingMode::D] {
+            let why = installed_target_refusal(m, t).expect("refused");
+            assert!(why.contains("installed Tailscale"), "{why}");
+        }
     }
 
     #[test]

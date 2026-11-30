@@ -441,6 +441,12 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
 /// Interface index of the network interface whose alias (the name shown in
 /// "Network Connections") is `alias`, `None` if there is none.
 pub fn interface_index_by_alias(alias: &str) -> io::Result<Option<u32>> {
+    Ok(interface_by_alias(alias)?.map(|(index, _)| index))
+}
+
+/// `(interface index, LUID)` of the network interface whose alias is
+/// `alias`, `None` if there is none. Read-only (IP helper table).
+pub fn interface_by_alias(alias: &str) -> io::Result<Option<(u32, u64)>> {
     let wanted: Vec<u16> = alias.encode_utf16().collect();
     let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
     // SAFETY: `table` is a valid out-pointer.
@@ -466,7 +472,8 @@ pub fn interface_index_by_alias(alias: &str) -> io::Result<Option<u32>> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(row.Alias.len());
-            (row.Alias[..len] == wanted[..]).then_some(row.InterfaceIndex)
+            (row.Alias[..len] == wanted[..])
+                .then_some((row.InterfaceIndex, row.InterfaceLuid.Value))
         })
     };
     // SAFETY: allocated by GetIfTable2; freed once.

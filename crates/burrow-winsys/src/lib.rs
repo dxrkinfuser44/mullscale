@@ -27,8 +27,8 @@ mod win;
 #[cfg(windows)]
 pub use owned::{
     ADMIN_PIPE_PREFIX, CREATE_SUSPENDED, KillOnCloseJob, WfpFilterSummary, admin_pipe_name,
-    dir_owner_acceptable, interface_index_by_alias, open_admin_pipe, pipe_server_pid,
-    process_user_sid, protect_dir, wfp_provider_filters,
+    dir_owner_acceptable, interface_by_alias, interface_index_by_alias, open_admin_pipe,
+    pipe_server_pid, process_user_sid, protect_dir, wfp_provider_filters,
 };
 #[cfg(windows)]
 pub use smbios::{MAX_RAW_SMBIOS_BYTES, RawSmbiosData, parse_raw_smbios_header, read_raw_smbios};

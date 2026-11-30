@@ -46,6 +46,7 @@ use crate::mullvad::{
     MullvadControl, MullvadError, RelayLocation,
 };
 use crate::persist::Store;
+use crate::settings::MeshTarget;
 use crate::share::{
     ServiceShareRecord, ShareRecordPresence, load_share_record, read_local_smbios_factors,
     remove_share_record, save_share_record, share_guidance,
@@ -72,6 +73,7 @@ pub const SETTINGS_FIELDS: &[&str] = &[
     "location",
     "allow_lan",
     "notifications_enabled",
+    "mesh_target",
 ];
 
 /// Service implementation.
@@ -281,6 +283,24 @@ pub fn command_status(e: CommandError) -> Status {
     }
 }
 
+/// Wire form of a mesh target.
+pub fn mesh_target_to_proto(t: MeshTarget) -> v1::MeshTarget {
+    match t {
+        MeshTarget::Burrow => v1::MeshTarget::Burrow,
+        MeshTarget::Installed => v1::MeshTarget::Installed,
+    }
+}
+
+/// Parses a wire mesh target (unspecified = Burrow; unknown values are
+/// rejected).
+pub fn mesh_target_from_proto(v: i32) -> Result<MeshTarget, Status> {
+    match v1::MeshTarget::try_from(v) {
+        Ok(v1::MeshTarget::Unspecified | v1::MeshTarget::Burrow) => Ok(MeshTarget::Burrow),
+        Ok(v1::MeshTarget::Installed) => Ok(MeshTarget::Installed),
+        Err(_) => Err(Status::invalid_argument(format!("unknown mesh_target {v}"))),
+    }
+}
+
 /// `v1::Settings` from the published view.
 pub fn settings_to_proto(p: &Published) -> v1::Settings {
     v1::Settings {
@@ -293,6 +313,7 @@ pub fn settings_to_proto(p: &Published) -> v1::Settings {
         location: p.settings.location.as_ref().map(RelayLocation::to_proto),
         allow_lan: p.settings.allow_lan,
         notifications_enabled: p.settings.notifications_enabled,
+        mesh_target: mesh_target_to_proto(p.settings.mesh_target).into(),
     }
 }
 
@@ -336,6 +357,7 @@ pub fn settings_patch(req: &v1::UpdateSettingsRequest) -> Result<SettingsPatch, 
             }
             "allow_lan" => patch.allow_lan = Some(s.allow_lan),
             "notifications_enabled" => patch.notifications_enabled = Some(s.notifications_enabled),
+            "mesh_target" => patch.mesh_target = Some(mesh_target_from_proto(s.mesh_target)?),
             _ => {
                 return Err(Status::invalid_argument(
                     "update_mask contains an unknown field name",

@@ -42,8 +42,13 @@ use crate::runtime_common::{load_intent, spawn_observers};
 use crate::server::BurrowService;
 use crate::server::acl::AccessPolicy;
 use crate::server::pipe;
-use crate::settings::{load_profiles, load_rules, load_settings};
+use crate::settings::{MeshTarget, load_profiles, load_rules, load_settings};
+use crate::tailscale::installed::{
+    INSTALLED_TAILSCALE_ADAPTER, INSTALLED_TAILSCALE_PIPE, InstalledServiceProbe,
+    InstalledTailscale, ReadOnlyLocalApi, validate_installed_tailscaled,
+};
 use crate::tailscale::localapi::LocalApiClient;
+use crate::tailscale::{LocalApi, TailscaledControl};
 use crate::tailscale::supervisor_windows::{
     Flavour, INSTALLED_TAILSCALE_SERVICE, TailnetdConfig, WindowsTailscaledSupervisor,
 };
@@ -343,6 +348,34 @@ fn protected_components(paths: &[&Path], tailscaled: &Path) -> ProtectedComponen
     out
 }
 
+/// `%ProgramFiles%` (and the 64-bit one, if set separately): where the
+/// installed Tailscale binary must live to be trusted as a mesh target.
+fn program_files_dirs() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramW6432"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect()
+}
+
+/// The installed Tailscale's binary, read-only from its SCM `ImagePath`
+/// and validated.
+fn installed_tailscaled() -> Result<PathBuf, String> {
+    let image = crate::scm::binary_path(INSTALLED_TAILSCALE_SERVICE)?;
+    validate_installed_tailscaled(image.as_deref(), &program_files_dirs())
+}
+
+/// Read-only SCM probe of the installed Tailscale service.
+struct InstalledScmProbe;
+
+impl InstalledServiceProbe for InstalledScmProbe {
+    fn running(&self) -> Result<bool, String> {
+        crate::scm::query(INSTALLED_TAILSCALE_SERVICE)
+            .map(|s| matches!(s, crate::scm::ScmState::Running { .. }))
+    }
+}
+
 /// Keeps trying to bring the patched daemon's service up until it runs.
 /// The driver stays blocked (daemon unavailable) meanwhile.
 async fn keep_vpnd_running() {
@@ -403,33 +436,84 @@ async fn run_owned(
             .collect::<Vec<_>>(),
         &tailscaled_bin,
     );
-    let rules = load_rules(&store, &protected);
     let auto_connect = settings.auto_connect;
-
-    // An installed Tailscale (even stopped) or an unreadable SCM: userspace.
-    let flavour = Flavour::for_installed_tailscale(!matches!(
-        crate::scm::query(INSTALLED_TAILSCALE_SERVICE),
-        Ok(crate::scm::ScmState::NotInstalled)
-    ));
-    tracing::info!(?flavour, "burrow-tailnetd flavour");
+    let target = settings.mesh_target;
+    tracing::info!(target = target.as_str(), "mesh target");
 
     tokio::spawn(keep_vpnd_running());
     let mullvad = Arc::new(
         GrpcMullvad::for_service(Path::new(VPND_PIPE), DEFAULT_VPND_SERVICE)
             .map_err(runtime_error)?,
     );
-    let localapi = Arc::new(
-        LocalApiClient::new(Path::new(burrow_winsys::BURROW_TAILNETD_PIPE)).without_magic_dns(),
-    );
     let (sup_tx, sup_rx) = mpsc::unbounded_channel();
-    let tailscaled = Arc::new(
-        WindowsTailscaledSupervisor::new(
-            TailnetdConfig::new(tailscaled_bin, &program_data, flavour),
-            Arc::clone(&localapi),
-            sup_tx,
-        )
-        .map_err(runtime_error)?,
-    );
+    let (tailscaled, localapi, interface, protected): (
+        Arc<dyn TailscaledControl>,
+        Arc<dyn LocalApi>,
+        String,
+        ProtectedComponents,
+    ) = match target {
+        MeshTarget::Burrow => {
+            // An installed Tailscale (even stopped) or an unreadable SCM:
+            // userspace.
+            let flavour = Flavour::for_installed_tailscale(!matches!(
+                crate::scm::query(INSTALLED_TAILSCALE_SERVICE),
+                Ok(crate::scm::ScmState::NotInstalled)
+            ));
+            tracing::info!(?flavour, "burrow-tailnetd flavour");
+            let localapi = Arc::new(
+                LocalApiClient::new(Path::new(burrow_winsys::BURROW_TAILNETD_PIPE))
+                    .without_magic_dns(),
+            );
+            let sup = Arc::new(
+                WindowsTailscaledSupervisor::new(
+                    TailnetdConfig::new(tailscaled_bin, &program_data, flavour),
+                    Arc::clone(&localapi),
+                    sup_tx,
+                )
+                .map_err(runtime_error)?,
+            );
+            (sup, localapi, flavour.interface().to_owned(), protected)
+        }
+        MeshTarget::Installed => {
+            // burrow-tailnetd is never started; the installed app is only
+            // observed (SCM state, LocalAPI status/prefs).
+            drop(sup_tx);
+            let binary = installed_tailscaled();
+            match &binary {
+                Ok(p) => tracing::info!(path = %p.display(), "mesh target: installed Tailscale"),
+                Err(e) => {
+                    tracing::error!(error = %e, "installed Tailscale rejected; staying blocked");
+                }
+            }
+            // Its binary is the protected tailscaled (no split-tunnel rule
+            // may exempt it).
+            let protected = match &binary {
+                Ok(p) => protected_components(
+                    &[vpnd_bin.as_deref(), me.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>(),
+                    p,
+                ),
+                Err(_) => protected,
+            };
+            let localapi: Arc<dyn LocalApi> = Arc::new(ReadOnlyLocalApi::new(Arc::new(
+                LocalApiClient::new(Path::new(INSTALLED_TAILSCALE_PIPE)).without_magic_dns(),
+            )));
+            let ctl = Arc::new(InstalledTailscale::new(
+                binary,
+                Arc::new(InstalledScmProbe),
+                Arc::clone(&localapi),
+            ));
+            (
+                ctl,
+                localapi,
+                INSTALLED_TAILSCALE_ADAPTER.to_owned(),
+                protected,
+            )
+        }
+    };
+    let rules = load_rules(&store, &protected);
     let installed = Arc::new(InstalledMullvadProbe::new().map_err(runtime_error)?);
     let arbiter: Arc<dyn ExternalVpnProbe> = installed.clone();
     let deps = Deps {
@@ -442,9 +526,7 @@ async fn run_owned(
     let (driver, handle) = Driver::new(
         DriverConfig {
             orchestrator: OrchestratorConfig::default(),
-            policy: PolicyParams {
-                interface: flavour.interface().to_owned(),
-            },
+            policy: PolicyParams { interface, target },
             protected: protected.clone(),
             backend: burrow_core::backend::BackendCapabilities::owned(
                 burrow_core::backend::Os::Windows,

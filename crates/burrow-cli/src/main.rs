@@ -591,6 +591,11 @@ struct SettingsSetArgs {
     quantum_resistant: Option<String>,
     #[arg(long, value_parser = ["on", "off"])]
     daita: Option<String>,
+    /// Which tailscaled the mesh permits serve: Burrow's own, or the
+    /// installed Tailscale app (Windows; Mode A only; applies after a
+    /// service restart).
+    #[arg(long, value_parser = ["burrow", "installed"])]
+    mesh_target: Option<String>,
     #[arg(long)]
     confirm_weaker: bool,
 }
@@ -984,10 +989,11 @@ fn settings_human(s: &v1::Settings) -> String {
     }
     let on = |b: bool| if b { "on" } else { "off" };
     format!(
-        "lockdown {} | LAN access {} | auto-connect {}",
+        "lockdown {} | LAN access {} | auto-connect {} | mesh target {}",
         on(s.lockdown_enabled),
         on(s.allow_lan),
-        on(s.auto_connect)
+        on(s.auto_connect),
+        mesh_target_name(s.mesh_target)
     )
 }
 
@@ -1053,8 +1059,18 @@ fn json_settings(s: &v1::Settings) -> Value {
             "hostname": l.hostname
         })),
         "allow_lan": s.allow_lan,
-        "notifications_enabled": s.notifications_enabled
+        "notifications_enabled": s.notifications_enabled,
+        "mesh_target": mesh_target_name(s.mesh_target)
     })
+}
+
+/// CLI name of a wire mesh target.
+fn mesh_target_name(v: i32) -> &'static str {
+    match v1::MeshTarget::try_from(v) {
+        Ok(v1::MeshTarget::Unspecified | v1::MeshTarget::Burrow) => "burrow",
+        Ok(v1::MeshTarget::Installed) => "installed",
+        Err(_) => "unknown",
+    }
 }
 
 fn json_profile(p: &v1::NetworkProfile) -> Value {
@@ -1401,6 +1417,7 @@ fn validate_command(command: &Command) -> Result<(), CliError> {
                 && args.obfuscation.is_none()
                 && args.quantum_resistant.is_none()
                 && args.daita.is_none()
+                && args.mesh_target.is_none()
             {
                 return Err(CliError::invalid(
                     "settings set requires at least one setting",
@@ -2220,6 +2237,14 @@ async fn execute(
                 args.notifications,
                 "notifications_enabled"
             );
+            if let Some(t) = args.mesh_target.as_deref() {
+                settings.mesh_target = if t == "installed" {
+                    v1::MeshTarget::Installed.into()
+                } else {
+                    v1::MeshTarget::Burrow.into()
+                };
+                mask.push("mesh_target".to_owned());
+            }
             if args.obfuscation.is_some()
                 || args.quantum_resistant.is_some()
                 || args.daita.is_some()
