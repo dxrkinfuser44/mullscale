@@ -28,6 +28,12 @@ burrow-service / burrow CLI from the workspace.
 | Mesh routing rules (5200–5203) installed while connecting, withdrawn on disconnect | **failed, fixed by patch 0015** (IPv6 rule → EAFNOSUPPORT on IPv6-less kernels), pass after |
 | Fresh boot blocks; Mode C + `lockdown off` actually unblocks; `lockdown on` re-blocks | **failed** (boot hold kept the daemon locked while status said "lockdown off"), **fixed in burrow-service**, pass after |
 
+These checks are now automated in `tests/linux/ci/e2e.sh` (38 checks,
+run by `.github/workflows/leak-tests.yml` on Ubuntu with IPv6 as well).
+On the wire, the only client flow while blocked or connecting without a
+tunnel is the daemon's own API endpoint (root, TCP/443), which its firewall
+permits deliberately so it can log in.
+
 Not covered: a connected tunnel (needs a VPN account; the pinned daemon
 cannot use a custom relay, so `tests/linux` cannot run as written — its
 "relay" is a UDP echo, and it needs IPv6), tailscaled under supervision
@@ -95,3 +101,10 @@ Bugs this found and fixed (all were invisible to unit tests):
 
 Still not verified anywhere: a connected tunnel with a real account (Mode A
 traffic, tailscaled under supervision while protected, device lease L1–L3).
+
+## Supply chain
+
+`cargo deny check`: advisories, bans, licenses, sources ok after updating
+`url` to 2.5.9 (RUSTSEC-2026-0592) and `rustix` to 1.1.6
+(RUSTSEC-2026-0486), and a crate-scoped NCSA exception for `libfuzzer-sys`
+(pulled in by GPUI).
