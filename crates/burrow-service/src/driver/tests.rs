@@ -380,6 +380,10 @@ impl Harness {
                     interface: IFACE.into(),
                 },
                 protected: ProtectedComponents::default(),
+                backend: burrow_core::backend::BackendCapabilities::owned(
+                    burrow_core::backend::Os::Windows,
+                    burrow_core::backend::TailnetFlavor::Kernel,
+                ),
             },
             deps,
             store,

@@ -872,8 +872,99 @@ fn status_json(state: &v1::State) -> Result<Value, CliError> {
             "interface": Value::Null,
             "tailnet_ip": tailnet_ip(tailnet),
             "fwmark": Value::Null
-        }
+        },
+        "backend": state.backend.as_ref().map(backend_json)
     }))
+}
+
+fn backend_kind_name(info: &v1::BackendInfo) -> &'static str {
+    match info.kind() {
+        v1::BackendKind::Owned => "owned",
+        v1::BackendKind::Harness => "harness",
+        v1::BackendKind::Unspecified => "unknown",
+    }
+}
+
+fn tailnet_flavor_name(info: &v1::BackendInfo) -> Option<&'static str> {
+    match info.tailnet_flavor() {
+        v1::TailnetFlavor::Kernel => Some("kernel"),
+        v1::TailnetFlavor::Userspace => Some("userspace"),
+        v1::TailnetFlavor::Unspecified => None,
+    }
+}
+
+fn availability_name(e: &v1::ModeAvailabilityEntry) -> &'static str {
+    match e.availability() {
+        v1::ModeAvailabilityKind::Available => "available",
+        v1::ModeAvailabilityKind::AvailableWithCaveat => "caveat",
+        v1::ModeAvailabilityKind::Refused => "refused",
+        v1::ModeAvailabilityKind::Unspecified => "unknown",
+    }
+}
+
+fn backend_json(info: &v1::BackendInfo) -> Value {
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    json!({
+        "kind": backend_kind_name(info),
+        "vpn_version": non_empty(&info.vpn_version),
+        "mesh_version": non_empty(&info.mesh_version),
+        "tailnet_flavor": tailnet_flavor_name(info),
+        "modes": info.modes.iter().filter_map(|e| {
+            let mode = grpc_mode(e.mode).ok()?;
+            Some(json!({
+                "mode": mode.to_string(),
+                "availability": availability_name(e),
+                "detail": non_empty(&e.detail),
+            }))
+        }).collect::<Vec<_>>()
+    })
+}
+
+/// The backend line and one line per mode.
+fn backend_human(info: &v1::BackendInfo) -> String {
+    let mut line = match info.kind() {
+        v1::BackendKind::Owned => "Backend: Burrow's own daemons".to_owned(),
+        v1::BackendKind::Harness => "Backend: installed VPN and mesh apps (harness)".to_owned(),
+        v1::BackendKind::Unspecified => "Backend: unknown".to_owned(),
+    };
+    if !info.vpn_version.is_empty() {
+        line.push_str(&format!(" | VPN {}", info.vpn_version));
+    }
+    if !info.mesh_version.is_empty() {
+        line.push_str(&format!(" | mesh {}", info.mesh_version));
+    }
+    if let Some(flavor) = tailnet_flavor_name(info) {
+        line.push_str(&format!(" | tailnet {flavor}"));
+    }
+    for e in &info.modes {
+        let Ok(mode) = grpc_mode(e.mode) else {
+            continue;
+        };
+        line.push_str(&format!("
+  Mode {mode}: {}", availability_name(e)));
+        if !e.detail.is_empty() {
+            line.push_str(&format!(" ({})", e.detail));
+        }
+    }
+    line
+}
+
+/// Why the service's backend refuses `mode`, if it reported that it does.
+fn mode_refusal(state: &v1::State, mode: RoutingMode) -> Option<String> {
+    let want = v1::RoutingMode::from(mode) as i32;
+    state
+        .backend
+        .as_ref()?
+        .modes
+        .iter()
+        .find(|e| e.mode == want && e.availability() == v1::ModeAvailabilityKind::Refused)
+        .map(|e| {
+            if e.detail.is_empty() {
+                "refused by the service".to_owned()
+            } else {
+                e.detail.clone()
+            }
+        })
 }
 
 fn tailnet_json(status: &v1::TailnetStatus) -> Value {
@@ -906,6 +997,16 @@ fn unmanaged(state: &v1::State) -> bool {
 }
 
 fn state_human(state: &v1::State) -> String {
+    let mut text = state_line(state);
+    if let Some(info) = &state.backend {
+        text.push('
+');
+        text.push_str(&backend_human(info));
+    }
+    text
+}
+
+fn state_line(state: &v1::State) -> String {
     if unmanaged(state) {
         return format!(
             "{} | installed apps, not verified by Burrow | lockdown {}",
@@ -1453,6 +1554,14 @@ async fn execute(
                     }
                 },
             )?;
+            let current = client
+                .get_state(v1::GetStateRequest {})
+                .await
+                .map_err(CliError::from_status)?
+                .into_inner();
+            if let Some(why) = mode_refusal(&current, mode) {
+                return Err(CliError::new(4, format!("Mode {mode} is not available: {why}")));
+            }
             let state = client
                 .set_routing_mode(v1::SetRoutingModeRequest {
                     mode: v1::RoutingMode::from(mode).into(),
@@ -2455,6 +2564,37 @@ mod tests {
     use tonic::transport::Server;
 
     use super::*;
+
+    fn backend_state() -> v1::State {
+        use burrow_core::backend::{BackendCapabilities, Os, TailnetFlavor};
+        v1::State {
+            backend: Some(burrow_proto::convert::backend_info_to_proto(
+                &BackendCapabilities::owned(Os::Windows, TailnetFlavor::Userspace),
+                "2026.6",
+                "",
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_prints_backend_and_modes() {
+        let text = backend_human(backend_state().backend.as_ref().unwrap());
+        assert!(text.starts_with("Backend: Burrow's own daemons | VPN 2026.6 | tailnet userspace"));
+        assert!(text.contains("Mode A: available"));
+        assert!(text.contains("Mode B: refused ("));
+        let json = status_json(&backend_state()).unwrap();
+        assert_eq!(json["backend"]["kind"], "owned");
+        assert_eq!(json["backend"]["modes"][1]["availability"], "refused");
+    }
+
+    #[test]
+    fn refused_mode_has_a_reason() {
+        let state = backend_state();
+        assert!(mode_refusal(&state, RoutingMode::A).is_none());
+        assert!(mode_refusal(&state, RoutingMode::B).is_some_and(|w| !w.is_empty()));
+        assert!(mode_refusal(&v1::State::default(), RoutingMode::B).is_none());
+    }
 
     /// A server run by an unprivileged user must not receive a single byte.
     #[cfg(windows)]

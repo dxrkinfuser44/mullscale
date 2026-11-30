@@ -82,24 +82,6 @@ pub const fn mode_has_permits(mode: RoutingMode) -> bool {
     matches!(mode, RoutingMode::A | RoutingMode::B)
 }
 
-/// Why the selected setting cannot be offered yet, if it cannot.
-pub const fn unsupported_reason(
-    mode: RoutingMode,
-    c_direct_underlay: bool,
-) -> Option<&'static str> {
-    match mode {
-        RoutingMode::A => None,
-        RoutingMode::B => Some(
-            "Mode B is not supported yet: the VPN daemon cannot route the Tailscale underlay directly. Use Mode A.",
-        ),
-        RoutingMode::C if c_direct_underlay => {
-            Some("Mode C with a direct underlay is not supported yet.")
-        }
-        RoutingMode::C => None,
-        RoutingMode::D => Some("Mode D (tailnet exit node) is not supported yet."),
-    }
-}
-
 /// The mesh-integration request for `mode`. Every mode that runs tailscaled
 /// gets the guard; the underlay always stays inside the tunnel (the daemon
 /// has no direct-underlay routing).
@@ -1017,15 +999,6 @@ mod tests {
         }
         assert!(!mode_has_permits(RoutingMode::C));
         assert!(!mode_has_permits(RoutingMode::D));
-    }
-
-    #[test]
-    fn unwired_settings_are_unsupported() {
-        assert!(unsupported_reason(RoutingMode::A, false).is_none());
-        assert!(unsupported_reason(RoutingMode::C, false).is_none());
-        assert!(unsupported_reason(RoutingMode::B, false).is_some());
-        assert!(unsupported_reason(RoutingMode::C, true).is_some());
-        assert!(unsupported_reason(RoutingMode::D, false).is_some());
     }
 
     #[test]

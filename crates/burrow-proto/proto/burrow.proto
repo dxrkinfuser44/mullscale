@@ -282,6 +282,47 @@ message State {
   ActiveProfile active_profile = 10;
   bool lockdown_enabled = 11;
   repeated Notice notices = 12;
+  // What the service runs on and which modes it can offer.
+  BackendInfo backend = 13;
+}
+
+enum BackendKind {
+  BACKEND_KIND_UNSPECIFIED = 0;
+  // Burrow's own VPN daemon and tailnet daemon.
+  BACKEND_KIND_OWNED = 1;
+  // Separately installed VPN and mesh apps (harness).
+  BACKEND_KIND_HARNESS = 2;
+}
+
+enum TailnetFlavor {
+  TAILNET_FLAVOR_UNSPECIFIED = 0;
+  TAILNET_FLAVOR_KERNEL = 1;
+  // Userspace networking: local proxies only.
+  TAILNET_FLAVOR_USERSPACE = 2;
+}
+
+enum ModeAvailabilityKind {
+  MODE_AVAILABILITY_KIND_UNSPECIFIED = 0;
+  MODE_AVAILABILITY_KIND_AVAILABLE = 1;
+  // Available; `detail` is a limitation clients MUST show.
+  MODE_AVAILABILITY_KIND_AVAILABLE_WITH_CAVEAT = 2;
+  // Not offered; `detail` is the reason.
+  MODE_AVAILABILITY_KIND_REFUSED = 3;
+}
+
+message ModeAvailabilityEntry {
+  RoutingMode mode = 1;
+  ModeAvailabilityKind availability = 2;
+  string detail = 3;
+}
+
+message BackendInfo {
+  BackendKind kind = 1;
+  // Empty when not known.
+  string vpn_version = 2;
+  string mesh_version = 3;
+  TailnetFlavor tailnet_flavor = 4;
+  repeated ModeAvailabilityEntry modes = 5;
 }
 
 message TunnelState {
