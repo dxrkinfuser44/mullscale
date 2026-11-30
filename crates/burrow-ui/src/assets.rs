@@ -10,12 +10,44 @@ pub const METAL_TORUS_POSTER: &str = "assets/ui/metal/glossy/torus/poster.png";
 pub const METAL_PILL_POSTER: &str = "assets/ui/metal/glossy/pill/poster.png";
 pub const METAL_SEAL_POSTER: &str = "assets/ui/metal/glossy/seal/poster.png";
 
-/// Embedded asset provider for `burrow-ui` so the emblem and static metal
-/// poster fallbacks work without relying on working-directory paths.
-///
-/// The posters come from the default (`glossy`) preset of
-/// `assets/ui/metal/manifest.json`; the animated frames themselves are
-/// embedded by `build.rs` and played by [`crate::metal_player`].
+/// Native pixel height of every metal poster (all are 384 px tall).
+pub const METAL_POSTER_PX: f32 = 384.0;
+
+/// Static chromatic-metal objects (single poster image each; the UI no
+/// longer animates them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetalObjectKind {
+    Star,
+    Torus,
+    Pill,
+    Seal,
+}
+
+impl MetalObjectKind {
+    pub const ALL: [Self; 4] = [Self::Star, Self::Torus, Self::Pill, Self::Seal];
+
+    /// Embedded poster asset path.
+    pub const fn poster(self) -> &'static str {
+        match self {
+            Self::Star => METAL_STAR_POSTER,
+            Self::Torus => METAL_TORUS_POSTER,
+            Self::Pill => METAL_PILL_POSTER,
+            Self::Seal => METAL_SEAL_POSTER,
+        }
+    }
+
+    /// Width / height of the poster.
+    pub const fn aspect(self) -> f32 {
+        match self {
+            Self::Pill => 860.0 / 384.0,
+            _ => 1.0,
+        }
+    }
+}
+
+/// Embedded asset provider for `burrow-ui` so the emblem and the static
+/// metal posters work without relying on working-directory paths. GPUI
+/// decodes each image once and caches it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BurrowAssets;
 

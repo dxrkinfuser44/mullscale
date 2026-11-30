@@ -12,11 +12,11 @@ use gpui::{
     Styled, Window, div, px,
 };
 
+use crate::assets::MetalObjectKind;
 use crate::commands::{REASON_D_DEFAULT, UiCommand};
 use crate::forms::{
     Availability, ExitPickerPurpose, HOST_PATH_FLAVOR, MAX_RULES, ProfileFormState,
 };
-use crate::metal_player::MetalObjectKind;
 use crate::state::{
     AppAction, RuleFilter, SecuritySummary, SettingsTab, StatusBadge, StatusTone,
     current_network_row, default_settings, device_share_state_label, device_share_tone,
@@ -290,16 +290,6 @@ fn general(
             move |this, _, _, cx| this.dispatch_action(AppAction::SetThemeMode(m), cx),
         ));
     }
-    let rm = ui::toggle(
-        "set-reduced-motion",
-        "Reduced motion",
-        app.vm.reduced_motion,
-        palette,
-        true,
-        window,
-        cx,
-        |this, _, _, cx| this.dispatch_action(AppAction::ToggleReducedMotion, cx),
-    );
     let hc = ui::toggle(
         "set-high-contrast",
         "High-contrast focus ring",
@@ -314,14 +304,7 @@ fn general(
         ui::card(palette)
             .child(ui::label_mono(palette, "APPEARANCE & ACCESSIBILITY"))
             .child(themes)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(space::SM))
-                    .child(rm)
-                    .child(hc),
-            ),
+            .child(div().flex().flex_row().gap(px(space::SM)).child(hc)),
     );
 
     // Service & updates.

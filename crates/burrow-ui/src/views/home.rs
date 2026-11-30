@@ -8,8 +8,8 @@ use burrow_proto::v1;
 use gpui::prelude::FluentBuilder;
 use gpui::{AnyElement, Context, Div, Hsla, IntoElement, ParentElement, Styled, Window, div, px};
 
+use crate::assets::MetalObjectKind;
 use crate::forms::ExitPickerPurpose;
-use crate::metal_player::MetalObjectKind;
 use crate::state::{
     AppAction, MeshUnderlay, Screen, SecuritySummary, SettingsTab, StatusTone, current_network_row,
     event_line, exit_node_display, protection, protocol_summary, ui_mode_name,
