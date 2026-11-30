@@ -137,10 +137,14 @@ try {
         Stop-Missing 'protoc (Protocol Buffers compiler)' 'Download protoc-<version>-win64.zip from https://github.com/protocolbuffers/protobuf/releases, unpack it, and set $env:PROTOC to the full path of bin\protoc.exe.'
     }
 
-    # Mullvad's prebuilt, signed binaries come from the dist-assets/binaries submodule.
-    & git -C $tree submodule update -q --init --depth 1 dist-assets/binaries
-    if ($LASTEXITCODE -ne 0) {
-        Stop-Missing 'dist-assets/binaries (Mullvad prebuilt binaries)' "Make the submodule fetchable (network access to github.com/mullvad/mullvadvpn-app-binaries), then rerun. Tried: git -C $tree submodule update --init dist-assets/binaries"
+    # Mullvad's prebuilt, signed binaries come from the dist-assets/binaries
+    # submodule; winfw.sln also builds libwfp and libcommon from the
+    # windows/libwfp and windows/windows-libraries submodules.
+    foreach ($sm in 'dist-assets/binaries', 'windows/libwfp', 'windows/windows-libraries') {
+        & git -C $tree -c core.longpaths=true submodule update -q --init --depth 1 $sm
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Missing "$sm (upstream submodule)" "Make the submodule fetchable (network access to github.com/mullvad), then rerun. Tried: git -C $tree submodule update --init $sm"
+        }
     }
     $binDir = Join-Path $tree "dist-assets\binaries\$Target"
     $wgNt = Join-Path $binDir 'wireguard-nt\mullvad-wireguard.dll'
@@ -154,7 +158,9 @@ try {
     # --- Build ---------------------------------------------------------
     . (Join-Path $Root 'scripts\ci\repro-env.ps1')
     $env:SOURCE_DATE_EPOCH = (& git -C $tree log -1 --format=%ct $pinned).Trim()
-    $env:RUSTFLAGS = "$($env:RUSTFLAGS) --remap-path-prefix=$tree=/build/mullvad".Trim()
+    # RUSTFLAGS replaces upstream's [target.*] rustflags in .cargo/config.toml,
+    # so its static CRT (no vcruntime140.dll needed at run time) is repeated here.
+    $env:RUSTFLAGS = "$($env:RUSTFLAGS) -Ctarget-feature=+crt-static --remap-path-prefix=$tree=/build/mullvad".Trim()
     Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
 
     # winfw.dll: upstream's C++ WFP module, linked by talpid-core.

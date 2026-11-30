@@ -11,6 +11,10 @@ param(
     [Parameter(Mandatory)][string]$VMName,
     [Parameter(Mandatory)][string]$OutFile,
     [string]$StockProviderPattern = '^(Mullvad VPN|Tailscale)',
+    # The fork keeps upstream's provider display names ("Mullvad VPN", ...);
+    # only its keys differ (patch 0012). Providers with these keys are
+    # Burrow's, never stock, whatever their name.
+    [string[]]$BurrowProviderKeys = @('{4d51a57c-0461-4bd7-90bb-2581312725a9}', '{897a8343-3e2a-49b2-a1f2-2067994b00a3}'),
     [string[]]$StockServices = @('MullvadVPN', 'Tailscale', 'mullvad-split-tunnel', 'wintun', 'WireGuard', 'wireguard', 'BurrowVpnd')
 )
 $ErrorActionPreference = 'Stop'
@@ -140,13 +144,14 @@ if (Test-Path -LiteralPath $filtersXml) {
     foreach ($pk in ($byProvider.Keys | Sort-Object)) {
         $name = if ($providerNames.ContainsKey($pk)) { $providerNames[$pk] } else { '' }
         $entry = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count; filters = $byProvider[$pk] }
-        if ($name -match $StockProviderPattern -and $name -notmatch 'Burrow') { $wfpStock[$pk] = $entry }
+        $burrowKey = $BurrowProviderKeys -contains $pk.ToLowerInvariant()
+        if ($name -match $StockProviderPattern -and $name -notmatch 'Burrow' -and -not $burrowKey) { $wfpStock[$pk] = $entry }
         else { $wfpOther[$pk] = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count } }
     }
     # Stock providers with zero filters still count as stock objects.
     foreach ($pk in $providerNames.Keys) {
         $n = $providerNames[$pk]
-        if ($n -match $StockProviderPattern -and $n -notmatch 'Burrow' -and -not $wfpStock.Contains($pk)) {
+        if ($n -match $StockProviderPattern -and $n -notmatch 'Burrow' -and -not ($BurrowProviderKeys -contains $pk.ToLowerInvariant()) -and -not $wfpStock.Contains($pk)) {
             $wfpStock[$pk] = [ordered]@{ name = $n; filterCount = 0; filters = [ordered]@{} }
         }
     }
