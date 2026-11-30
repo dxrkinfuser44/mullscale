@@ -46,7 +46,9 @@ pub const REASON_NO_CLEAR_IN_D: &str =
     "Mode D always uses an exit node. Leaving Mode D is a mode change.";
 
 /// Every mutating or RPC-backed UI command.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is written by hand so device ids never reach logs or panics.
+#[derive(Clone, PartialEq)]
 pub enum UiCommand {
     RefreshAll,
     StartConnection {
@@ -107,6 +109,157 @@ pub enum UiCommand {
         include_ssids: bool,
         include_hostnames: bool,
     },
+    /// Re-read `GetDeviceShareStatus`.
+    RefreshDeviceShare,
+    /// `AdoptDevice` with `from_installed_app` (the UI never handles account
+    /// numbers or device ids typed by the user; manual adopt is CLI-only).
+    /// `acknowledged` is set only by the confirm dialog.
+    AdoptInstalledDevice {
+        acknowledged: bool,
+    },
+    /// `TakeoverDeviceShare`; `device_name` is for the confirm dialog only.
+    /// `expected_device_id` is passed through from the status, never shown.
+    TakeoverDeviceShare {
+        expected_device_id: String,
+        device_name: String,
+        acknowledged: bool,
+    },
+    /// `LeaveDeviceShare` (keeps the device on the account).
+    LeaveDeviceShare {
+        expected_device_id: String,
+        device_name: String,
+        acknowledged: bool,
+    },
+}
+
+/// Placeholder printed instead of a device id.
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for UiCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::StartConnection {
+                mode,
+                confirm_weaker,
+            } => f
+                .debug_struct("StartConnection")
+                .field("mode", mode)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::StopConnection => f.write_str("StopConnection"),
+            Self::Reconnect => f.write_str("Reconnect"),
+            Self::SetRoutingMode {
+                mode,
+                confirm_weaker,
+            } => f
+                .debug_struct("SetRoutingMode")
+                .field("mode", mode)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::SetLocation { location } => f
+                .debug_struct("SetLocation")
+                .field("location", location)
+                .finish(),
+            Self::TailnetUp {
+                accept_routes,
+                shields_up,
+            } => f
+                .debug_struct("TailnetUp")
+                .field("accept_routes", accept_routes)
+                .field("shields_up", shields_up)
+                .finish(),
+            Self::TailnetDown => f.write_str("TailnetDown"),
+            Self::SetExitNode {
+                peer_id,
+                allow_lan_access,
+            } => f
+                .debug_struct("SetExitNode")
+                .field("peer_id", peer_id)
+                .field("allow_lan_access", allow_lan_access)
+                .finish(),
+            Self::UpdateSettings {
+                settings,
+                update_mask,
+                confirm_weaker,
+            } => f
+                .debug_struct("UpdateSettings")
+                .field("settings", settings)
+                .field("update_mask", update_mask)
+                .field("confirm_weaker", confirm_weaker)
+                .finish(),
+            Self::CreateNetworkProfile { profile } => f
+                .debug_struct("CreateNetworkProfile")
+                .field("profile", profile)
+                .finish(),
+            Self::UpdateNetworkProfile { profile } => f
+                .debug_struct("UpdateNetworkProfile")
+                .field("profile", profile)
+                .finish(),
+            Self::DeleteNetworkProfile { id } => f
+                .debug_struct("DeleteNetworkProfile")
+                .field("id", id)
+                .finish(),
+            Self::SaveSplitTunnelRule {
+                replace_rule_id,
+                rule,
+                existing,
+            } => f
+                .debug_struct("SaveSplitTunnelRule")
+                .field("replace_rule_id", replace_rule_id)
+                .field("rule", rule)
+                .field("existing", existing)
+                .finish(),
+            Self::DeleteSplitTunnelRule { rule_id } => f
+                .debug_struct("DeleteSplitTunnelRule")
+                .field("rule_id", rule_id)
+                .finish(),
+            Self::InspectPath {
+                destination_ip,
+                executable,
+            } => f
+                .debug_struct("InspectPath")
+                .field("destination_ip", destination_ip)
+                .field("executable", executable)
+                .finish(),
+            Self::RunLeakCheck => f.write_str("RunLeakCheck"),
+            Self::ExportDiagnostics {
+                include_ip_addresses,
+                include_ssids,
+                include_hostnames,
+            } => f
+                .debug_struct("ExportDiagnostics")
+                .field("include_ip_addresses", include_ip_addresses)
+                .field("include_ssids", include_ssids)
+                .field("include_hostnames", include_hostnames)
+                .finish(),
+            Self::RefreshDeviceShare => f.write_str("RefreshDeviceShare"),
+            Self::AdoptInstalledDevice { acknowledged } => f
+                .debug_struct("AdoptInstalledDevice")
+                .field("acknowledged", acknowledged)
+                .finish(),
+            Self::TakeoverDeviceShare {
+                expected_device_id: _,
+                device_name,
+                acknowledged,
+            } => f
+                .debug_struct("TakeoverDeviceShare")
+                .field("expected_device_id", &format_args!("{REDACTED}"))
+                .field("device_name", device_name)
+                .field("acknowledged", acknowledged)
+                .finish(),
+            Self::LeaveDeviceShare {
+                expected_device_id: _,
+                device_name,
+                acknowledged,
+            } => f
+                .debug_struct("LeaveDeviceShare")
+                .field("expected_device_id", &format_args!("{REDACTED}"))
+                .field("device_name", device_name)
+                .field("acknowledged", acknowledged)
+                .finish(),
+        }
+    }
 }
 
 impl UiCommand {
@@ -119,6 +272,7 @@ impl UiCommand {
                 | UiCommand::InspectPath { .. }
                 | UiCommand::RunLeakCheck
                 | UiCommand::ExportDiagnostics { .. }
+                | UiCommand::RefreshDeviceShare
         )
     }
 
@@ -143,6 +297,10 @@ impl UiCommand {
             UiCommand::InspectPath { .. } => "Inspect path",
             UiCommand::RunLeakCheck => "Leak check",
             UiCommand::ExportDiagnostics { .. } => "Export diagnostics",
+            UiCommand::RefreshDeviceShare => "Refresh shared device",
+            UiCommand::AdoptInstalledDevice { .. } => "Use installed app's device",
+            UiCommand::TakeoverDeviceShare { .. } => "Take over shared device",
+            UiCommand::LeaveDeviceShare { .. } => "Leave shared device",
         }
     }
 }
@@ -159,6 +317,12 @@ pub enum ConfirmVariant {
     /// Global or per-profile auto-apply on while weaker profiles exist
     /// (client-side gate only).
     EnableAutoApply,
+    /// Adopt the installed Mullvad app's device as a lease.
+    AdoptDevice,
+    /// Take over a stale shared device.
+    TakeoverDevice,
+    /// Leave the shared device.
+    LeaveDevice,
 }
 
 /// Modal confirmation required before any weakening command is sent.
@@ -237,6 +401,60 @@ impl ConfirmWeakerDialog {
                     .to_string(),
             acknowledged: false,
             pending_command: pending,
+        }
+    }
+}
+
+const DEVICE_HEADER: &str = "CONFIRM SHARED DEVICE";
+
+/// Policy notice shown before adopting the installed app's device.
+pub const ADOPT_POLICY_NOTICE: &str = "Burrow will use the device that the installed Mullvad VPN app is signed in with, as a lease. Sharing one device between two apps is not approved by Mullvad. The installed app takes the device back automatically when it reconnects, and Burrow takes it again before its next connect. Your account number is read by the service from the installed app and is never shown here."; // ui-names-provider: device-share policy wording
+
+impl ConfirmWeakerDialog {
+    fn adopt_device() -> Self {
+        Self {
+            variant: ConfirmVariant::AdoptDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: ADOPT_POLICY_NOTICE.to_string(),
+            checkbox_label: "I understand sharing is not approved by Mullvad and the installed app will take the device back when it reconnects.".to_string(), // ui-names-provider: device-share policy wording
+            acknowledged: false,
+            pending_command: UiCommand::AdoptInstalledDevice { acknowledged: true },
+        }
+    }
+
+    fn takeover_device(expected_device_id: String, device_name: String) -> Self {
+        let name = escape_untrusted_text(&device_name);
+        Self {
+            variant: ConfirmVariant::TakeoverDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: format!(
+                "Take over the shared device \"{name}\"? The other system using it will lose the device until it takes it back."
+            ),
+            checkbox_label: format!("Take over \"{name}\"."),
+            acknowledged: false,
+            pending_command: UiCommand::TakeoverDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: true,
+            },
+        }
+    }
+
+    fn leave_device(expected_device_id: String, device_name: String) -> Self {
+        let name = escape_untrusted_text(&device_name);
+        Self {
+            variant: ConfirmVariant::LeaveDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: format!(
+                "Stop using the shared device \"{name}\" on this system? The device stays on your account; Burrow will need a device again before it can connect."
+            ),
+            checkbox_label: format!("Leave \"{name}\"."),
+            acknowledged: false,
+            pending_command: UiCommand::LeaveDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: true,
+            },
         }
     }
 }
@@ -419,6 +637,23 @@ impl CommandGate {
                     unavailable("Choose Exclude or Include first.")
                 }
             }
+            UiCommand::AdoptInstalledDevice { acknowledged: a } if !(a && acknowledged) => Err(
+                GateRejection::NeedsConfirmation(Box::new(ConfirmWeakerDialog::adopt_device())),
+            ),
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: a,
+            } if !(a && acknowledged) => Err(GateRejection::NeedsConfirmation(Box::new(
+                ConfirmWeakerDialog::takeover_device(expected_device_id, device_name),
+            ))),
+            UiCommand::LeaveDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: a,
+            } if !(a && acknowledged) => Err(GateRejection::NeedsConfirmation(Box::new(
+                ConfirmWeakerDialog::leave_device(expected_device_id, device_name),
+            ))),
             other => Ok(other),
         }
     }
@@ -857,6 +1092,47 @@ mod tests {
     }
 
     #[test]
+    fn device_share_actions_always_need_a_confirm_dialog() {
+        let c = ctx(&[]);
+        let d = needs_dialog(CommandGate::prepare(
+            UiCommand::AdoptInstalledDevice { acknowledged: true },
+            &c,
+        ));
+        assert_eq!(d.variant, ConfirmVariant::AdoptDevice);
+        assert!(d.body.contains("not approved by Mullvad")); // ui-names-provider: device-share policy wording
+        assert!(d.body.contains("take"));
+        let mut ok = d.clone();
+        ok.acknowledged = true;
+        assert_eq!(
+            CommandGate::prepare_confirmed(&ok, &c),
+            Ok(UiCommand::AdoptInstalledDevice { acknowledged: true })
+        );
+
+        let t = needs_dialog(CommandGate::prepare(
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id: "secret-id".into(),
+                device_name: "Tidy Owl".into(),
+                acknowledged: true,
+            },
+            &c,
+        ));
+        assert_eq!(t.variant, ConfirmVariant::TakeoverDevice);
+        assert!(t.checkbox_label.contains("Tidy Owl"));
+        assert!(!t.body.contains("secret-id") && !t.checkbox_label.contains("secret-id"));
+
+        let l = needs_dialog(CommandGate::prepare(
+            UiCommand::LeaveDeviceShare {
+                expected_device_id: String::new(),
+                device_name: "Tidy Owl".into(),
+                acknowledged: false,
+            },
+            &c,
+        ));
+        assert_eq!(l.variant, ConfirmVariant::LeaveDevice);
+        assert!(CommandGate::prepare(UiCommand::RefreshDeviceShare, &c).is_ok());
+    }
+
+    #[test]
     fn stored_mode_d_profile_can_still_be_edited() {
         let mut stored = profile("dee", v1::RoutingMode::D, true);
         stored.weaker_confirmed = false;
@@ -866,5 +1142,35 @@ mod tests {
         assert!(
             CommandGate::prepare(UiCommand::UpdateNetworkProfile { profile: stored }, &c).is_ok()
         );
+    }
+
+    #[test]
+    fn debug_redacts_device_ids() {
+        let id = "dev-1234-secret";
+        for cmd in [
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id: id.into(),
+                device_name: "Quick Otter".into(),
+                acknowledged: false,
+            },
+            UiCommand::LeaveDeviceShare {
+                expected_device_id: id.into(),
+                device_name: "Quick Otter".into(),
+                acknowledged: true,
+            },
+        ] {
+            let text = format!("{cmd:?}");
+            assert!(!text.contains(id), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(text.contains("Quick Otter"), "{text}");
+            let pretty = format!("{cmd:#?}");
+            assert!(!pretty.contains(id), "{pretty}");
+            let dialog = format!(
+                "{:?}",
+                ConfirmWeakerDialog::takeover_device(id.into(), "Quick Otter".into())
+            );
+            assert!(!dialog.contains(id), "{dialog}");
+        }
+        assert_eq!(format!("{:?}", UiCommand::RefreshAll), "RefreshAll");
     }
 }
