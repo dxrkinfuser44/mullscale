@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrWhiteSpace($BundleDir)) {
-    $BundleDir = Join-Path $RepoRoot "target\bundle\$Target"
+    $BundleDir = Join-Path $RepoRoot "dist\windows"  # staged by scripts\build-mullvad-daemon.ps1 and scripts\ci\fetch-tailscaled.ps1
 }
 if ([string]::IsNullOrWhiteSpace($OutputMsi)) {
     $OutputMsi = Join-Path $RepoRoot "target\release\burrow-$ProductVersion-$Target.msi"
