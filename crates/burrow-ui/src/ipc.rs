@@ -831,6 +831,14 @@ mod tests {
     fn unprivileged_pipe_server_receives_nothing() {
         use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
+        // An elevated test process creates pipes owned by Administrators,
+        // which the client rightly trusts (CI runners are elevated).
+        if burrow_proto::endpoint::process_is_privileged() {
+            eprintln!(
+                "skipped: needs an unelevated process (the pipe owner would be Administrators)"
+            );
+            return;
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

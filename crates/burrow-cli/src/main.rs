@@ -2635,14 +2635,7 @@ mod tests {
         use tokio::net::windows::named_pipe::ServerOptions;
         // An elevated test process creates pipes owned by Administrators,
         // which the client rightly trusts (CI runners are elevated).
-        // `net session` succeeds only in an elevated process.
-        let elevated = std::process::Command::new("net")
-            .arg("session")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if elevated {
+        if burrow_proto::endpoint::process_is_privileged() {
             eprintln!(
                 "skipped: needs an unelevated process (the pipe owner would be Administrators)"
             );
