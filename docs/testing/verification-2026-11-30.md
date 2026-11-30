@@ -71,8 +71,9 @@ first 20 s focused it used 48–57 % vs 0.9 % now. First frame: median
 patched daemon (winfw, mullvad-setup), fetches tailscaled, builds the MSI
 (CI-only `-AllowUnreviewedForCiTest`), installs it, exercises the service,
 installs stock Mullvad VPN 2026.6 (signature checked) and Tailscale 1.104.5
-(digest checked) next to it, then uninstalls Burrow. Run 46517791246 (commit 76a870b):
-**101 checks passed, 0 failed.** Highlights:
+(digest checked) next to it, then uninstalls Burrow. Run 46522699518 (commit 3825af9):
+**105 checks passed, 0 failed** (incl. UDP DNS probes to 1.1.1.1:53 next to
+every TCP block check, with a positive control). Highlights:
 
 * MSI: files, services (LocalSystem, manual, not started by the installer),
   no stock service names, no split-tunnel driver shipped, machine PATH,
