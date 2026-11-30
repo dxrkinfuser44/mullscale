@@ -3,11 +3,23 @@
 .SYNOPSIS
   Installs the Burrow app and command-line tool on Windows from built binaries.
 .DESCRIPTION
-  No Windows service is registered. To control your installed apps, run
-  burrow-service.exe harness from a normal (not elevated) prompt.
-  The official VPN and mesh apps are not touched. See installer\README.md.
+  By default no Windows service is registered. To control your installed apps,
+  run burrow-service.exe harness from a normal (not elevated) prompt.
+  With -Owned, also installs Burrow's own backend side by side with any
+  installed VPN or mesh app: the patched daemon as the BurrowVpnd service
+  (InstallDir\resources), tailscaled.exe next to burrow-service.exe, the
+  burrow-service service (owned backend, manual start) and %ProgramData%\Burrow
+  (SYSTEM and Administrators only).
+  The official VPN and mesh apps, their services, folders and drivers are never
+  touched. See installer\README.md and docs\release\packaging-notes.md.
 .PARAMETER BinDir
   Folder holding burrow.exe, burrow-ui.exe and burrow-service.exe.
+.PARAMETER Owned
+  Also install the owned backend from -BundleDir (default dist\windows, staged by
+  scripts\build-mullvad-daemon.ps1 and scripts\ci\fetch-tailscaled.ps1).
+.PARAMETER BundleDir
+  Folder holding tailscaled.exe, burrow-mullvad-daemon.exe, burrow-mullvad-setup.exe,
+  winfw.dll and mullvad-wireguard.dll (with -Owned).
 .PARAMETER NoSystemChanges
   Only copy files: no PATH, Start menu or Apps list changes (no admin needed).
 .PARAMETER DryRun
@@ -19,6 +31,8 @@ param(
     [string]$InstallDir,
     [switch]$NoPath,
     [switch]$NoSystemChanges,
+    [switch]$Owned,
+    [string]$BundleDir,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -40,7 +54,23 @@ $sources = [ordered]@{
     'LICENSE.txt'        = Join-Path $repo 'LICENSE'
     'uninstall.ps1'      = Join-Path $PSScriptRoot 'uninstall.ps1'
 }
-$missing = @($sources.Values | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+if (-not $BundleDir) { $BundleDir = Join-Path $repo 'dist\windows' }
+# Owned backend: tailscaled.exe beside burrow-service.exe (its default
+# --tailscaled path); the patched daemon in resources\ (its resource dir).
+$resourceSources = [ordered]@{}
+if ($Owned) {
+    if ($NoSystemChanges) { throw '-Owned registers services and cannot be combined with -NoSystemChanges.' }
+    $sources['tailscaled.exe'] = Join-Path $BundleDir 'tailscaled.exe'
+    foreach ($n in 'burrow-mullvad-daemon.exe', 'burrow-mullvad-setup.exe', 'winfw.dll', 'mullvad-wireguard.dll') {
+        $resourceSources[$n] = Join-Path $BundleDir $n
+    }
+    foreach ($svcName in 'burrow-service', 'BurrowVpnd') {
+        if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+            throw "A service named $svcName already exists (another Burrow install?). Remove it first."
+        }
+    }
+}
+$missing = @(@($sources.Values) + @($resourceSources.Values) | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
 if ($missing.Count) {
     $missing | ForEach-Object { Write-Host "missing: $_" }
     throw 'Required files are missing. Build first: cargo build --release --locked -p burrow-cli -p burrow-ui -p burrow-service'
@@ -71,6 +101,11 @@ $addPath = -not $NoSystemChanges -and -not $NoPath
 
 if ($DryRun) {
     $sources.Keys | ForEach-Object { Write-Host "would copy: $_ -> $InstallDir" }
+    $resourceSources.Keys | ForEach-Object { Write-Host "would copy: $_ -> $InstallDir\resources" }
+    if ($Owned) {
+        Write-Host 'would register services BurrowVpnd and burrow-service (manual start, not started)'
+        Write-Host "would create $env:ProgramData\Burrow (SYSTEM and Administrators only)"
+    }
     if (-not $NoSystemChanges) {
         if ($addPath) { Write-Host "would add to the system PATH: $InstallDir" }
         Write-Host "would create shortcut: $startMenu"
@@ -85,6 +120,8 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # Written first and updated after each step, so a failed install can be removed.
 $manifest = [ordered]@{
     files         = @($sources.Keys)
+    resourceFiles = @($resourceSources.Keys)
+    services      = @()
     systemChanges = -not $NoSystemChanges
     pathAdded     = $false
     shortcut      = $null
@@ -98,6 +135,35 @@ Save-Manifest
 try {
     foreach ($name in $sources.Keys) {
         Copy-Item -LiteralPath $sources[$name] -Destination (Join-Path $InstallDir $name)
+    }
+
+    if ($Owned) {
+        $resDir = Join-Path $InstallDir 'resources'
+        New-Item -ItemType Directory -Force -Path $resDir | Out-Null
+        foreach ($name in $resourceSources.Keys) {
+            Copy-Item -LiteralPath $resourceSources[$name] -Destination (Join-Path $resDir $name)
+        }
+
+        # SYSTEM and Administrators only; inheritance from ProgramData cut.
+        $dataDir = Join-Path $env:ProgramData 'Burrow'
+        New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm('O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+        Set-Acl -LiteralPath $dataDir -AclObject $acl
+
+        # Burrow's own service names only (BurrowVpnd per patches/mullvad/0001).
+        $vpndBin = '"{0}" --run-as-service' -f (Join-Path $resDir 'burrow-mullvad-daemon.exe')
+        $svcBin = '"{0}" service-run --backend owned' -f (Join-Path $InstallDir 'burrow-service.exe')
+        $services = [ordered]@{
+            BurrowVpnd       = @($vpndBin, 'Burrow VPN Daemon')
+            'burrow-service' = @($svcBin, 'Burrow Service')
+        }
+        foreach ($svcName in $services.Keys) {
+            & sc.exe create $svcName binPath= $services[$svcName][0] start= demand obj= LocalSystem DisplayName= $services[$svcName][1] | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not register service $svcName" }
+            $manifest.services = @($manifest.services) + $svcName
+            Save-Manifest
+        }
     }
 
     if ($addPath) {
@@ -144,6 +210,10 @@ catch {
 }
 
 Write-Host "Installed to $InstallDir."
-Write-Host 'No Windows service was registered, and other VPN software was not touched.'
+if ($Owned) {
+    Write-Host 'Registered BurrowVpnd and burrow-service (manual start; not started). Other VPN and mesh software was not touched.'
+    Write-Host 'Start the owned backend from an elevated prompt: Start-Service burrow-service'
+}
+else { Write-Host 'No Windows service was registered, and other VPN software was not touched.' }
 Write-Host "To control your installed VPN and mesh apps, run as a normal user: `"$InstallDir\burrow-service.exe`" harness"
 if ($manifest.pathAdded) { Write-Host 'Open a new terminal to use the burrow command.' }
