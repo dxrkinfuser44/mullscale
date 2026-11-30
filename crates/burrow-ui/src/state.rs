@@ -1261,6 +1261,7 @@ pub fn default_settings() -> v1::Settings {
         location: None,
         allow_lan: false,
         notifications_enabled: true,
+        mesh_target: v1::MeshTarget::Burrow as i32,
     }
 }
 

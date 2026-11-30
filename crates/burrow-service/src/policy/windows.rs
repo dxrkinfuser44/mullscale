@@ -82,9 +82,23 @@ async fn index_of(name: &str) -> Result<Option<u32>, String> {
     blocking(move || burrow_winsys::interface_index_by_alias(&name)).await
 }
 
+async fn luid_of(name: &str) -> Result<Option<u64>, String> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let name = name.to_owned();
+    blocking(move || burrow_winsys::interface_by_alias(&name))
+        .await
+        .map(|f| f.map(|(_, luid)| luid))
+}
+
 impl LiveVerifier for WindowsVerifier {
     fn interface_index<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<Option<u32>, String>> {
         Box::pin(index_of(name))
+    }
+
+    fn interface_luid<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<Option<u64>, String>> {
+        Box::pin(luid_of(name))
     }
 
     fn check(

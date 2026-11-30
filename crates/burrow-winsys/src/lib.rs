@@ -26,7 +26,7 @@ mod svc;
 mod win;
 #[cfg(windows)]
 pub use owned::{
-    ADMIN_PIPE_PREFIX, KillOnCloseJob, WfpFilterSummary, admin_pipe_name, interface_index_by_alias,
+    ADMIN_PIPE_PREFIX, KillOnCloseJob, WfpFilterSummary, admin_pipe_name, interface_by_alias, interface_index_by_alias,
     open_admin_pipe, pipe_server_pid, process_user_sid, protect_dir, wfp_provider_filters,
 };
 #[cfg(windows)]

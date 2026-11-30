@@ -29,6 +29,32 @@ pub struct ServiceSettings {
     pub allow_lan: bool,
     /// Desktop notifications.
     pub notifications_enabled: bool,
+    /// Which tailscaled the mesh permits are for. Read at service start.
+    pub mesh_target: MeshTarget,
+}
+
+/// Which tailscaled Burrow's mesh integration serves
+/// (`docs/design/side-by-side.md` §3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MeshTarget {
+    /// Burrow's own tailscaled (burrow-tailnetd), supervised by the service.
+    #[default]
+    Burrow,
+    /// The separately installed Tailscale app (Windows): Burrow starts no
+    /// tailscaled, permits the installed app's adapter, and only observes
+    /// the installed app read-only.
+    Installed,
+}
+
+impl MeshTarget {
+    /// Wire/CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Burrow => "burrow",
+            Self::Installed => "installed",
+        }
+    }
 }
 
 impl Default for ServiceSettings {
@@ -40,6 +66,7 @@ impl Default for ServiceSettings {
             location: None,
             allow_lan: false,
             notifications_enabled: true,
+            mesh_target: MeshTarget::Burrow,
         }
     }
 }

@@ -370,6 +370,7 @@ fn harness_with(fake: Arc<Fake>) -> Harness {
             orchestrator: OrchestratorConfig::default(),
             policy: PolicyParams {
                 interface: "burrow-test0".into(),
+                target: crate::settings::MeshTarget::Burrow,
             },
             protected: ProtectedComponents::default(),
         },

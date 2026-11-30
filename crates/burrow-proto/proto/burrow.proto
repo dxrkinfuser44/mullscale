@@ -491,6 +491,21 @@ message Settings {
   RelayLocation location = 7;
   bool allow_lan = 8;
   bool notifications_enabled = 9;
+  // Which tailscaled the mesh permits serve. Read by burrow-service at start;
+  // a change takes effect after a service restart (a notice says so).
+  MeshTarget mesh_target = 10;
+}
+
+// Mesh target (Windows owned backend, docs/design/side-by-side.md section 3).
+enum MeshTarget {
+  // Treated as BURROW.
+  MESH_TARGET_UNSPECIFIED = 0;
+  // Burrow's own tailscaled (burrow-tailnetd).
+  MESH_TARGET_BURROW = 1;
+  // The installed Tailscale app: Burrow starts no tailscaled, permits that
+  // app's adapter inside the tunnel and observes it read-only. Modes C and D
+  // are refused (they would change the app's prefs).
+  MESH_TARGET_INSTALLED = 2;
 }
 
 message UpdateSettingsRequest {
