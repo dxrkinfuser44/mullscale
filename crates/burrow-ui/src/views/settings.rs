@@ -98,6 +98,22 @@ fn general(
         ));
     }
 
+    // Routing modes need Burrow's own services.
+    if crate::state::unmanaged(&app.vm.service_state) {
+        return col
+            .child(
+                ui::card(palette)
+                    .child(ui::label_mono(palette, "INSTALLED APPS"))
+                    .child(ui::muted(
+                        palette,
+                        "Burrow is controlling your installed VPN and mesh apps. Routing modes, \
+                         split tunnelling and leak checks are not available, and Burrow does not \
+                         verify protection.",
+                    )),
+            )
+            .into_any_element();
+    }
+
     // Current mode (switch now).
     col = col.child(
         ui::card(palette)

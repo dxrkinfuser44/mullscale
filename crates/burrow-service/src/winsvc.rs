@@ -5,8 +5,15 @@
 //! `StopPending`, signals the runtime to shut down (driver asserts lockdown
 //! on the VPN daemon and stops tailscaled; the VPN daemon itself is never
 //! told to unblock), waits for it, and only then reports `Stopped`.
+//!
+//! `Running` is reported only once the body calls [`mark_ready`]; until then
+//! the service is `StartPending` with advancing checkpoints, and a body that
+//! returns first is reported `Stopped` without ever having been `Running`.
+//! `Preshutdown` is accepted (instead of `Shutdown`) so the fail-closed stop
+//! gets the SCM's longer pre-shutdown timeout.
 
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -75,6 +82,14 @@ pub fn uninstall() -> windows_service::Result<()> {
 /// The service body: receives a shutdown signal, returns the exit code.
 pub type ServiceBody = fn(watch::Receiver<bool>) -> u32;
 
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Called by the service body once it is serving: only then does the SCM see
+/// `Running`.
+pub fn mark_ready() {
+    READY.store(true, Ordering::SeqCst);
+}
+
 static BODY: std::sync::OnceLock<ServiceBody> = std::sync::OnceLock::new();
 
 /// Runs under the SCM dispatcher. Blocks until the service has stopped.
@@ -83,7 +98,21 @@ pub fn run(body: ServiceBody) -> windows_service::Result<()> {
     burrow_winsys::run_dispatcher(SERVICE_NAME, service_main)
 }
 
-fn status(state: ServiceState, accept: ServiceControlAccept, code: u32) -> ServiceStatus {
+/// Controls accepted while running: `Preshutdown` replaces `Shutdown`.
+fn running_controls() -> ServiceControlAccept {
+    ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN
+}
+
+fn status(
+    state: ServiceState,
+    accept: ServiceControlAccept,
+    code: u32,
+    checkpoint: u32,
+) -> ServiceStatus {
+    let pending = matches!(
+        state,
+        ServiceState::StartPending | ServiceState::StopPending
+    );
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
@@ -93,12 +122,9 @@ fn status(state: ServiceState, accept: ServiceControlAccept, code: u32) -> Servi
         } else {
             ServiceExitCode::ServiceSpecific(code)
         },
-        checkpoint: 0,
-        wait_hint: Duration::from_secs(if state == ServiceState::Running {
-            0
-        } else {
-            45
-        }),
+        // Checkpoints must advance while pending, and be 0 otherwise.
+        checkpoint: if pending { checkpoint } else { 0 },
+        wait_hint: Duration::from_secs(if pending { 30 } else { 0 }),
         process_id: None,
     }
 }
@@ -120,35 +146,93 @@ fn service_main(_args: Vec<OsString>) {
         ServiceState::StartPending,
         ServiceControlAccept::empty(),
         0,
+        1,
     ));
-    let _ = h.set_service_status(status(
-        ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        0,
-    ));
-    let mut watcher = stop_rx.clone();
-    let reporter = h;
-    // Report StopPending as soon as a stop is requested; the body then
-    // performs the fail-closed shutdown sequence.
-    std::thread::spawn(move || {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            rt.block_on(async {
-                let _ = watcher.wait_for(|s| *s).await;
-            });
-            let _ = reporter.set_service_status(status(
-                ServiceState::StopPending,
-                ServiceControlAccept::empty(),
-                0,
-            ));
-        }
-    });
+    // Reports progress while the body runs: StartPending until it is ready,
+    // Running once it is, StopPending (still advancing) after a stop request.
+    let finished = std::sync::Arc::new(AtomicBool::new(false));
+    let reporter = {
+        let finished = std::sync::Arc::clone(&finished);
+        let stop = stop_rx.clone();
+        std::thread::spawn(move || {
+            let mut checkpoint = 1u32;
+            let mut running = false;
+            while !finished.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                let reported = if *stop.borrow() {
+                    running = false;
+                    checkpoint += 1;
+                    Some(status(
+                        ServiceState::StopPending,
+                        ServiceControlAccept::empty(),
+                        0,
+                        checkpoint,
+                    ))
+                } else if READY.load(Ordering::SeqCst) {
+                    if running {
+                        None
+                    } else {
+                        running = true;
+                        Some(status(ServiceState::Running, running_controls(), 0, 0))
+                    }
+                } else {
+                    checkpoint += 1;
+                    Some(status(
+                        ServiceState::StartPending,
+                        ServiceControlAccept::empty(),
+                        0,
+                        checkpoint,
+                    ))
+                };
+                if let Some(s) = reported {
+                    let _ = h.set_service_status(s);
+                }
+            }
+        })
+    };
     let code = BODY.get().map_or(1, |b| b(stop_rx));
+    finished.store(true, Ordering::SeqCst);
+    let _ = reporter.join();
     let _ = h.set_service_status(status(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         code,
+        0,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_states_advance_and_running_accepts_preshutdown() {
+        let a = status(
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            0,
+            3,
+        );
+        assert_eq!((a.checkpoint, a.wait_hint.as_secs()), (3, 30));
+        let b = status(
+            ServiceState::StopPending,
+            ServiceControlAccept::empty(),
+            0,
+            4,
+        );
+        assert_eq!(b.checkpoint, 4);
+        let run = status(ServiceState::Running, running_controls(), 0, 9);
+        assert_eq!((run.checkpoint, run.wait_hint.as_secs()), (0, 0));
+        assert!(
+            run.controls_accepted
+                .contains(ServiceControlAccept::PRESHUTDOWN)
+        );
+        assert!(
+            !run.controls_accepted
+                .contains(ServiceControlAccept::SHUTDOWN)
+        );
+        let stopped = status(ServiceState::Stopped, ServiceControlAccept::empty(), 1, 5);
+        assert_eq!(stopped.exit_code, ServiceExitCode::ServiceSpecific(1));
+        assert_eq!(stopped.checkpoint, 0);
+    }
 }

@@ -58,10 +58,16 @@ pub const METAL_TEXTURE_MAX_HEIGHT: u32 = 192;
 /// a texture at least as dense as the screen and never upscaled/blurred.
 pub const METAL_HERO_TEXTURE_MAX_HEIGHT: u32 = 768;
 
-/// Decode-time height cap for `kind` (see the two constants above).
+/// Cap for the Settings seal, drawn at 24 logical px: 3x scale = 72 device
+/// px. Decoding its 48 frames at the generic 192 px cap cost ~7 MB of RAM
+/// (plus atlas copies) that stayed resident for the whole session.
+pub const METAL_SEAL_TEXTURE_MAX_HEIGHT: u32 = 72;
+
+/// Decode-time height cap for `kind` (see the constants above).
 pub const fn texture_cap(kind: MetalObjectKind) -> u32 {
     match kind {
         MetalObjectKind::Torus => METAL_HERO_TEXTURE_MAX_HEIGHT,
+        MetalObjectKind::Seal => METAL_SEAL_TEXTURE_MAX_HEIGHT,
         _ => METAL_TEXTURE_MAX_HEIGHT,
     }
 }
@@ -759,6 +765,26 @@ mod tests {
                     .0
                     .iter()
                     .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3])
+            );
+        }
+    }
+
+    #[test]
+    fn seal_cap_is_small_and_applied() {
+        assert_eq!(
+            texture_cap(MetalObjectKind::Seal),
+            METAL_SEAL_TEXTURE_MAX_HEIGHT
+        );
+        assert!(texture_cap(MetalObjectKind::Seal) < METAL_TEXTURE_MAX_HEIGHT);
+        assert_eq!(texture_cap(MetalObjectKind::Star), METAL_TEXTURE_MAX_HEIGHT);
+        let lib = MetalLibrary::load_preset(None);
+        if let Some(obj) = lib.objects.get(&MetalObjectKind::Seal) {
+            let seq = decode_sequence(obj, &lib.source, texture_cap(MetalObjectKind::Seal))
+                .expect("decodes");
+            assert!(
+                seq.frames
+                    .iter()
+                    .all(|f| f.size(0).height.0 as u32 <= METAL_SEAL_TEXTURE_MAX_HEIGHT)
             );
         }
     }

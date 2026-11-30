@@ -6,12 +6,18 @@ on:
     paths:
       - "crates/**"
       - "tests/linux/**"
+      - "patches/**"
+      - "third_party/**"
+      - "rust-toolchain.toml"
       - ".github/workflows/leak-tests.yml"
   pull_request:
     branches: [main]
     paths:
       - "crates/**"
       - "tests/linux/**"
+      - "patches/**"
+      - "third_party/**"
+      - "rust-toolchain.toml"
       - ".github/workflows/leak-tests.yml"
   workflow_dispatch:
 
@@ -24,13 +30,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install netns and packet-capture tools
         run: |
@@ -38,7 +49,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends iproute2 nftables tcpdump iputils-ping
 
       - name: Build burrow binaries
-        run: cargo build --workspace --locked
+        run: cargo build --locked -p burrow-service -p burrow-cli
 
       - name: Run Linux netns leak test suite
         run: |

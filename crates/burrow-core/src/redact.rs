@@ -21,6 +21,8 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use crate::text::{escape_terminal, escape_terminal_field};
+
 /// Placeholder printed for secrets.
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -335,7 +337,7 @@ impl Redactor {
                 };
                 let matcher = RegexBuilder::new(&source).build().ok()?;
                 let mut found = false;
-                for matched in matcher.find_iter(input) {
+                for matched in boundary_matches(&matcher, input) {
                     found = true;
                     if !include {
                         candidates.push((matched.start(), matched.end(), tag, category));
@@ -363,6 +365,45 @@ impl Redactor {
         output.push_str(&input[cursor..]);
         Some((output, redactions, disclosed))
     }
+}
+
+/// Matches of `matcher` in `input` that are whole tokens: a match whose first
+/// (last) character is alphanumeric must not touch an alphanumeric character
+/// before (after) it. A peer named `a` or `fail` therefore masks the name
+/// itself, not the letters inside `failed` or `available`. Names are still
+/// masked next to punctuation (`laptop.tail.ts.net`, `se-got`), which errs on
+/// the private side.
+fn boundary_matches<'a>(
+    matcher: &'a Regex,
+    input: &'a str,
+) -> impl Iterator<Item = regex::Match<'a>> + 'a {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at <= input.len() {
+            let m = matcher.find_at(input, at)?;
+            let before_ok = !m.as_str().chars().next().is_some_and(char::is_alphanumeric)
+                || !input[..m.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let after_ok = !m
+                .as_str()
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                || !input[m.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if before_ok && after_ok {
+                at = m.end().max(m.start() + 1);
+                return Some(m);
+            }
+            // Retry just past this start so overlapping matches are seen.
+            at = m.start() + input[m.start()..].chars().next().map_or(1, char::len_utf8);
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -500,6 +541,20 @@ mod tests {
         })
         .redact("LAPTOP.TAIL1234.TS.NET");
         assert_eq!(out.text, "[HOST]");
+    }
+
+    #[test]
+    fn short_names_match_whole_tokens_only() {
+        let out = Redactor::new(RedactionOptions {
+            known_hostnames: vec!["a".into(), "fail".into(), "xa a".into()],
+            known_ssids: vec!["Net".into()],
+            ..RedactionOptions::default()
+        })
+        .redact("connection failed: peer a is available, fail! xa a, Network Net-5 (Net)");
+        assert_eq!(
+            out.text,
+            "connection failed: peer [HOST] is available, [HOST]! [HOST], Network [SSID]-5 ([SSID])"
+        );
     }
 
     proptest! {

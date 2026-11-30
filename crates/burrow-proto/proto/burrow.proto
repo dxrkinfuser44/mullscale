@@ -82,6 +82,18 @@ service Burrow {
 
   // ---- Diagnostics -------------------------------------------------------------
   rpc ExportDiagnostics(ExportDiagnosticsRequest) returns (DiagnosticsBundle);
+
+  // ---- Account / device ----------------------------------------------------
+  rpc LoginAccount(LoginAccountRequest) returns (AccountStatus);
+  rpc LogoutAccount(LogoutAccountRequest) returns (LogoutAccountResponse);
+  rpc GetAccountStatus(GetAccountStatusRequest) returns (AccountStatus);
+
+  // ---- Device share (dual-boot) --------------------------------------------
+  rpc GetDeviceShareStatus(GetDeviceShareStatusRequest) returns (DeviceShareStatus);
+  rpc ExportDeviceShare(ExportDeviceShareRequest) returns (ExportDeviceShareResponse);
+  rpc ImportDeviceShare(ImportDeviceShareRequest) returns (DeviceShareStatus);
+  rpc TakeoverDeviceShare(TakeoverDeviceShareRequest) returns (DeviceShareStatus);
+  rpc LeaveDeviceShare(LeaveDeviceShareRequest) returns (LeaveDeviceShareResponse);
 }
 
 // =============================================================================
@@ -133,6 +145,9 @@ enum ProtectionStatus {
   PROTECTION_STATUS_PROTECTED_WEAKER = 4;
   // Stopped by the user; Mullvad's own lockdown setting governs traffic.
   PROTECTION_STATUS_DISCONNECTED = 5;
+  // Harness mode: the service drives separately installed VPN and mesh apps.
+  // It reports what they say and makes NO protection guarantee.
+  PROTECTION_STATUS_UNMANAGED = 6;
 }
 
 enum BlockReason {
@@ -623,3 +638,105 @@ message DiagnosticsBundle {
   repeated string disclosed_categories = 2;
   uint32 redactions = 3;
 }
+
+// =============================================================================
+// Account / device
+// =============================================================================
+
+enum AccountDeviceState {
+  ACCOUNT_DEVICE_STATE_UNSPECIFIED = 0;
+  ACCOUNT_DEVICE_STATE_LOGGED_IN = 1;
+  ACCOUNT_DEVICE_STATE_LOGGED_OUT = 2;
+  ACCOUNT_DEVICE_STATE_REVOKED = 3;
+}
+
+message LoginAccountRequest {
+  // SENSITIVE: Mullvad account number. Never logged or echoed.
+  string account_number = 1;
+}
+
+message LogoutAccountRequest {}
+
+message LogoutAccountResponse {}
+
+message GetAccountStatusRequest {}
+
+message AccountStatus {
+  AccountDeviceState state = 1;
+  // Empty when logged out. Never includes the account number.
+  string device_name = 2;
+  // Empty when logged out or when caller is not an operator.
+  string device_id = 3;
+  // Account expiry when available (operators only).
+  google.protobuf.Timestamp expiry = 4;
+}
+
+// =============================================================================
+// Device share (dual-boot)
+// =============================================================================
+
+enum DeviceShareState {
+  DEVICE_SHARE_STATE_UNSPECIFIED = 0;
+  DEVICE_SHARE_STATE_NOT_SHARED = 1;
+  DEVICE_SHARE_STATE_HEALTHY = 2;
+  DEVICE_SHARE_STATE_NO_VAULT = 3;
+  DEVICE_SHARE_STATE_VAULT_UNAVAILABLE = 4;
+  DEVICE_SHARE_STATE_STALE = 5;
+  DEVICE_SHARE_STATE_WRONG_MACHINE = 6;
+  DEVICE_SHARE_STATE_REVOKED = 7;
+  DEVICE_SHARE_STATE_CORRUPT = 8;
+}
+
+message DeviceShareVaultLocator {
+  string gpt_partuuid = 1;
+  string rel_path = 2;
+}
+
+message GetDeviceShareStatusRequest {}
+
+message DeviceShareStatus {
+  DeviceShareState state = 1;
+  // Empty when not shared.
+  string device_name = 2;
+  // Empty when not shared or when caller is not an operator.
+  string device_id = 3;
+  uint64 key_generation = 4;
+  // Human-readable names of bound hardware factors (never values).
+  repeated string bound_factors = 5;
+  // Non-empty when state is blocked or degraded.
+  string guidance = 6;
+}
+
+message ExportDeviceShareRequest {
+  reserved 1; // Removed caller-supplied passphrase; the service generates it.
+  DeviceShareVaultLocator vault = 2;
+  // Bundle lifetime in seconds (capped at 24 h; 0 = 24 h).
+  uint64 ttl_seconds = 3;
+}
+
+message ExportDeviceShareResponse {
+  bytes bundle = 1;
+  // SENSITIVE: one-time generated passphrase. Never logged.
+  string passphrase = 2;
+}
+
+message ImportDeviceShareRequest {
+  bytes bundle = 1;
+  // SENSITIVE: passphrase. Never logged.
+  string passphrase = 2;
+  // SENSITIVE: account number (optional if daemon already has one). Never logged.
+  string account_number = 3;
+  bool dry_run = 4;
+  bool confirm_remove_current_device = 5;
+}
+
+message TakeoverDeviceShareRequest {
+  string expected_device_id = 1;
+}
+
+message LeaveDeviceShareRequest {
+  bool remove_device_from_account = 1;
+  string expected_device_id = 2;
+}
+
+message LeaveDeviceShareResponse {}

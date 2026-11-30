@@ -10,7 +10,8 @@ source = "https://pkgs.tailscale.com/stable/"
 license = "BSD-3-Clause"
 
 [upstream.mullvad_daemon]
-version = "2025.5"
+# Must equal tag= in docs/upstream/PINNED_REV (verify-checksums enforces it).
+version = "2026.6"
 submodule = "third_party/mullvadvpn-app"
 patch_dir = "patches/mullvad"
 license = "GPL-3.0-only"
@@ -19,7 +20,9 @@ license = "GPL-3.0-only"
 name = "tailscaled"
 target = "x86_64-unknown-linux-gnu"
 filename = "tailscaled"
-sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+# Extracted from the official 1.82.0 tarball; archive SHA-256:
+# c4ad89554f2289c6aefedc261148c5c08c6db78354ae7b3726608b8c8910cc2b
+sha256 = "1e18d4a77f00637519288c271f88fa97407d86c2aa050dfe03f0b167942a4dc6"
 
 [[artifacts]]
 name = "mullvad-daemon"
@@ -31,7 +34,9 @@ sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
 name = "tailscaled"
 target = "aarch64-unknown-linux-gnu"
 filename = "tailscaled"
-sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+# Extracted from the official 1.82.0 tarball; archive SHA-256:
+# 617ed1594b608427fc0c98756d10a19df21387177905062e6fa3d6e9a8d9d09b
+sha256 = "1e24a5b9959c73c5f6cf57504fb20427e8f8cb0e201547f1651d95fcfbfc134f"
 
 [[artifacts]]
 name = "mullvad-daemon"
@@ -43,7 +48,9 @@ sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
 name = "tailscaled"
 target = "x86_64-pc-windows-msvc"
 filename = "tailscaled.exe"
-sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+# Extracted from the official signed 1.82.0 MSI; MSI SHA-256:
+# 32b8ad3ca2202d090bebe8e2d8108bcdd8c9371d4840ebf7c03288a9af133715
+sha256 = "d859b31c5f4a74f50285bb72d7848aa3fae4dc74b16b488ef932eb6f12007fca"
 
 [[artifacts]]
 name = "mullvad-daemon"

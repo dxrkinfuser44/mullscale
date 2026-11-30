@@ -43,7 +43,9 @@ pub struct TailscaledPaths {
 struct Running {
     seq: u64,
     pid: Option<u32>,
-    stop: oneshot::Sender<oneshot::Sender<()>>,
+    /// Asks the owning task to terminate the child; it replies whether the
+    /// child was reaped.
+    stop: oneshot::Sender<oneshot::Sender<bool>>,
     started: Instant,
 }
 
@@ -53,6 +55,8 @@ struct Inner {
     backoff: Backoff,
     /// Run time of the last run that ended in a crash.
     last_crash_run: Option<Duration>,
+    /// PID that a stop could not get rid of.
+    lingering: Option<i32>,
 }
 
 /// Production [`TailscaledControl`].
@@ -91,6 +95,7 @@ impl<L: LocalApi> TailscaledSupervisor<L> {
                     Duration::from_secs(60),
                 ),
                 last_crash_run: None,
+                lingering: None,
             })),
         }
     }
@@ -120,61 +125,111 @@ impl<L: LocalApi> TailscaledSupervisor<L> {
         ]
     }
 
+    /// Returns `Ok` only once no tailscaled of ours is left; otherwise the
+    /// PID file is kept so that the next call tries again.
     async fn stop_current(&self) -> Result<(), TailscaledError> {
         let running = self.lock().running.take();
         let stopped_something = if let Some(r) = running {
+            let pid = r.pid.and_then(|p| i32::try_from(p).ok());
             let (done_tx, done_rx) = oneshot::channel();
-            if r.stop.send(done_tx).is_ok() {
-                let _ = tokio::time::timeout(STOP_GRACE * 2, done_rx).await;
+            let reaped = r.stop.send(done_tx).is_ok()
+                && matches!(
+                    tokio::time::timeout(STOP_GRACE * 3, done_rx).await,
+                    Ok(Ok(true))
+                );
+            if !reaped
+                && let Some(pid) = pid
+                && !process_gone(pid)
+            {
+                self.lock().lingering = Some(pid);
+                return Err(TailscaledError::Stop(format!(
+                    "process {pid} is still running"
+                )));
             }
             tracing::info!(seq = r.seq, pid = ?r.pid, uptime = ?r.started.elapsed(), "tailscaled stopped");
             true
         } else {
-            self.stop_stale().await
+            self.stop_stale().await?
         };
-        let _ = std::fs::remove_file(&self.paths.pid_file);
+        self.lock().lingering = None;
+        if let Err(e) = std::fs::remove_file(&self.paths.pid_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, "cannot remove the tailscaled PID file");
+        }
         if stopped_something {
             self.cleanup().await;
         }
         Ok(())
     }
 
-    /// Stops a tailscaled left behind by a previous service instance, if the
-    /// PID file names a process that is provably ours (same binary, our
-    /// socket on its command line).
-    async fn stop_stale(&self) -> bool {
-        let Ok(text) = std::fs::read_to_string(&self.paths.pid_file) else {
-            return false;
+    /// Stops a tailscaled left behind by a previous service instance or by a
+    /// failed stop. `Ok(true)` if one was stopped, `Ok(false)` if there was
+    /// none. A process is only signalled if it is provably ours.
+    async fn stop_stale(&self) -> Result<bool, TailscaledError> {
+        let fail = |why: String| Err(TailscaledError::Stop(why));
+        let lingering = self.lock().lingering;
+        let pid = match std::fs::read_to_string(&self.paths.pid_file) {
+            Ok(text) => match text.trim().parse::<i32>() {
+                Ok(pid) if pid > 1 => pid,
+                _ => {
+                    return fail(format!(
+                        "malformed PID file {}",
+                        self.paths.pid_file.display()
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match lingering {
+                Some(pid) => pid,
+                None => return Ok(false),
+            },
+            Err(e) => return fail(format!("cannot read the PID file: {e}")),
         };
-        let Ok(pid) = text.trim().parse::<i32>() else {
-            return false;
-        };
-        if pid <= 1 || !self.is_our_tailscaled(pid) {
-            return false;
+        match self.identify(pid) {
+            Identity::Gone => return Ok(false),
+            Identity::Unknown => {
+                return fail(format!(
+                    "cannot tell whether process {pid} is our tailscaled"
+                ));
+            }
+            Identity::Ours => {}
         }
         tracing::warn!(pid, "stopping stale tailscaled from a previous run");
-        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
-        let deadline = Instant::now() + STOP_GRACE;
-        while Instant::now() < deadline && Path::new(&format!("/proc/{pid}")).exists() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+            // Re-checked before each signal in case the PID was reused.
+            if self.identify(pid) != Identity::Ours {
+                break;
+            }
+            if let Err(e) = kill(Pid::from_raw(pid), signal) {
+                tracing::warn!(pid, %signal, error = %e, "cannot signal tailscaled");
+            }
+            let deadline = Instant::now() + STOP_GRACE;
+            while Instant::now() < deadline && !process_gone(pid) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
-        if self.is_our_tailscaled(pid) {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        if process_gone(pid) || self.identify(pid) == Identity::Gone {
+            Ok(true)
+        } else {
+            self.lock().lingering = Some(pid);
+            fail(format!("process {pid} survived SIGKILL"))
         }
-        true
     }
 
-    fn is_our_tailscaled(&self, pid: i32) -> bool {
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-        let bin = std::fs::canonicalize(&self.paths.bin).ok();
-        if exe.is_none() || exe != bin {
-            return false;
+    fn identify(&self, pid: i32) -> Identity {
+        use std::io::ErrorKind;
+        if process_gone(pid) {
+            return Identity::Gone;
         }
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            return false;
+        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(c) => c,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Identity::Gone,
+            Err(_) => return Identity::Unknown,
         };
-        let want = format!("--socket={}", self.paths.socket.display());
-        cmdline.split(|b| *b == 0).any(|arg| arg == want.as_bytes())
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        // The binary may be missing in the middle of an upgrade.
+        let bin = std::fs::canonicalize(&self.paths.bin).unwrap_or_else(|_| self.paths.bin.clone());
+        classify(exe.as_deref(), &cmdline, &bin, &self.paths.socket)
     }
 
     /// `tailscaled --cleanup` removes routes/rules/DNS config left by an
@@ -229,14 +284,28 @@ impl<L: LocalApi> TailscaledSupervisor<L> {
         }
         crate::persist::ensure_private_dir(&self.paths.state_dir)
             .map_err(|e| TailscaledError::Spawn(e.to_string()))?;
+        // tailscaled makes its socket world-accessible: the directory is the
+        // only thing keeping local users off the LocalAPI.
+        let socket_dir = self
+            .paths
+            .socket
+            .parent()
+            .ok_or_else(|| TailscaledError::Spawn("socket has no parent directory".into()))?;
+        crate::persist::ensure_private_dir(socket_dir)
+            .map_err(|e| TailscaledError::Spawn(e.to_string()))?;
         let _ = std::fs::remove_file(&self.paths.socket);
         let mut child = process::spawn("tailscaled", &self.paths.bin, &self.args(), &[])
             .map_err(|e| TailscaledError::Spawn(e.to_string()))?;
         let pid = child.id();
-        if let Some(pid) = pid {
-            let _ = crate::persist::write_atomic(&self.paths.pid_file, pid.to_string().as_bytes());
+        // Without the PID file a later instance could not find this process.
+        if let Some(pid) = pid
+            && let Err(e) =
+                crate::persist::write_atomic(&self.paths.pid_file, pid.to_string().as_bytes())
+        {
+            process::terminate(&mut child, STOP_GRACE).await;
+            return Err(TailscaledError::Spawn(e.to_string()));
         }
-        let (stop_tx, mut stop_rx) = oneshot::channel::<oneshot::Sender<()>>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<oneshot::Sender<bool>>();
         let seq = {
             let mut g = self.lock();
             let seq = g.next_seq;
@@ -266,15 +335,24 @@ impl<L: LocalApi> TailscaledSupervisor<L> {
                     }
                 }
                 done = &mut stop_rx => {
-                    process::terminate(&mut child, STOP_GRACE).await;
+                    let reaped = process::terminate(&mut child, STOP_GRACE).await;
                     if let Ok(done) = done {
-                        let _ = done.send(());
+                        let _ = done.send(reaped);
                     }
                 }
             }
         });
-        if let Err(e) = self.wait_ready(seq).await {
-            let _ = self.stop_current().await;
+        let ready = match self.wait_ready(seq).await {
+            // tailscaled must not have widened the directory.
+            Ok(()) if !is_private(socket_dir) => Err(TailscaledError::NotReady(
+                "the LocalAPI socket directory is no longer private".into(),
+            )),
+            other => other,
+        };
+        if let Err(e) = ready {
+            if let Err(stop) = self.stop_current().await {
+                tracing::error!(error = %stop, "failed to stop tailscaled after a failed start");
+            }
             return Err(e);
         }
         Ok(())
@@ -291,6 +369,172 @@ impl<L: LocalApi> TailscaledControl for TailscaledSupervisor<L> {
     }
 
     fn is_running(&self) -> bool {
-        self.lock().running.is_some()
+        let g = self.lock();
+        g.running.is_some() || g.lingering.is_some_and(|pid| !process_gone(pid))
+    }
+}
+
+/// Whether a PID file entry is our tailscaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    /// Our process no longer exists (the PID may now be someone else's).
+    Gone,
+    /// Provably ours.
+    Ours,
+    /// Cannot tell: never signal it, never claim it stopped.
+    Unknown,
+}
+
+/// Both our socket argument and our binary: ours. Neither: an unrelated
+/// process reusing the PID. Only one of them: unknown.
+fn classify(exe: Option<&Path>, cmdline: &[u8], bin: &Path, socket: &Path) -> Identity {
+    use std::os::unix::ffi::OsStrExt;
+    let mut want = b"--socket=".to_vec();
+    want.extend_from_slice(socket.as_os_str().as_bytes());
+    let has_socket = cmdline.split(|b| *b == 0).any(|arg| arg == want);
+    // The kernel appends " (deleted)" once the file has been replaced.
+    let same_exe = exe.is_some_and(|exe| {
+        let raw = exe.as_os_str().as_bytes();
+        raw.strip_suffix(b" (deleted)").unwrap_or(raw) == bin.as_os_str().as_bytes()
+    });
+    match (has_socket, same_exe) {
+        (true, true) => Identity::Ours,
+        (false, false) => Identity::Gone,
+        _ => Identity::Unknown,
+    }
+}
+
+/// No such process, or only a zombie (which holds no sockets or devices).
+fn process_gone(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| matches!(rest.trim_start().chars().next(), Some('Z' | 'X'))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// A real directory with no group or other access.
+fn is_private(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tailscale::localapi::LocalApiClient;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    /// Kills the stand-in process however the test ends.
+    struct Proc(Child);
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("burrow-tsd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn supervisor(d: &Path, bin: PathBuf) -> TailscaledSupervisor<LocalApiClient> {
+        let socket = d.join("sock").join("tailscaled.sock");
+        let api = Arc::new(LocalApiClient::new(&socket));
+        let (events, _) = mpsc::unbounded_channel();
+        TailscaledSupervisor::new(
+            TailscaledPaths {
+                bin,
+                socket,
+                state_dir: d.join("state"),
+                pid_file: d.join("tailscaled.pid"),
+                tun: "bt-test0".into(),
+            },
+            api,
+            events,
+        )
+    }
+
+    /// A shell that ignores SIGTERM, with `last` as an extra argument.
+    fn stubborn(shell: &Path, last: &str) -> Proc {
+        let child = Command::new(shell)
+            .arg0("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", last])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        Proc(child)
+    }
+
+    fn record(s: &TailscaledSupervisor<LocalApiClient>, p: &Proc) {
+        std::fs::write(&s.paths.pid_file, p.0.id().to_string()).unwrap();
+    }
+
+    #[test]
+    fn classification() {
+        let bin = Path::new("/usr/lib/burrow/tailscaled");
+        let sock = Path::new("/run/burrow/tailscaled/tailscaled.sock");
+        let ours = b"tailscaled\0--socket=/run/burrow/tailscaled/tailscaled.sock\0";
+        let other = b"sleep\x00100\0";
+        let deleted = Path::new("/usr/lib/burrow/tailscaled (deleted)");
+        let sh = Path::new("/bin/sh");
+        assert_eq!(classify(Some(bin), ours, bin, sock), Identity::Ours);
+        assert_eq!(classify(Some(deleted), ours, bin, sock), Identity::Ours);
+        assert_eq!(classify(Some(sh), other, bin, sock), Identity::Gone);
+        assert_eq!(classify(None, other, bin, sock), Identity::Gone);
+        assert_eq!(classify(None, ours, bin, sock), Identity::Unknown);
+        assert_eq!(classify(Some(sh), ours, bin, sock), Identity::Unknown);
+        assert_eq!(classify(Some(bin), other, bin, sock), Identity::Unknown);
+    }
+
+    #[tokio::test]
+    async fn foreign_pid_is_never_signalled() {
+        let d = tempdir("foreign");
+        let s = supervisor(&d, d.join("tailscaled"));
+        let mut p = stubborn(Path::new("/bin/sh"), "unrelated");
+        record(&s, &p);
+        s.stop().await.unwrap();
+        assert!(p.0.try_wait().unwrap().is_none());
+        assert!(!s.paths.pid_file.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn unverifiable_pid_is_an_error_and_keeps_the_pid_file() {
+        let d = tempdir("unknown");
+        let s = supervisor(&d, d.join("tailscaled"));
+        // Our socket argument, but a different binary.
+        let arg = format!("--socket={}", s.paths.socket.display());
+        let mut p = stubborn(Path::new("/bin/sh"), &arg);
+        record(&s, &p);
+        assert!(matches!(s.stop().await, Err(TailscaledError::Stop(_))));
+        assert!(p.0.try_wait().unwrap().is_none());
+        assert!(s.paths.pid_file.exists());
+        std::fs::write(&s.paths.pid_file, b"junk").unwrap();
+        assert!(s.stop().await.is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn replaced_binary_is_still_recognised_and_killed() {
+        let d = tempdir("deleted");
+        let bin = d.join("tailscaled");
+        std::fs::copy("/bin/sh", &bin).unwrap();
+        let s = supervisor(&d, bin.clone());
+        let arg = format!("--socket={}", s.paths.socket.display());
+        let p = stubborn(&bin, &arg);
+        record(&s, &p);
+        std::fs::remove_file(&bin).unwrap();
+        // Ignores SIGTERM, so this takes the grace period and then SIGKILL.
+        s.stop().await.unwrap();
+        assert!(process_gone(p.0.id() as i32));
+        assert!(!s.paths.pid_file.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

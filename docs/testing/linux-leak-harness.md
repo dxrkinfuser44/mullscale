@@ -48,7 +48,7 @@ Every command that creates or mutates interfaces, routes, firewall rules, packet
 ## Running the Matrix
 
 ```bash
-sudo ./tests/linux/run_matrix.sh \
+sudo bash ./tests/linux/run_matrix.sh \
   --distro auto \
   --burrow-bin ./target/release/burrow \
   --service-bin ./target/release/burrow-service \

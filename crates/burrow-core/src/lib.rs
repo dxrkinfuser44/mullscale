@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod device_share;
 pub mod mode;
 pub mod orchestrator;
 pub mod profile;

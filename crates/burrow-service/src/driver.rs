@@ -12,6 +12,9 @@
 //!   than its own timeout. Generation tags make interleaving safe; in
 //!   addition the executor refuses to *start* tailscaled unless the action's
 //!   generation is still current and the orchestrator still permits it.
+//! * Starting tailscaled can take a long time, so inputs are also handled
+//!   while it is in flight. An input that invalidates the start (or a
+//!   shutdown) cancels it and stops tailscaled before the next action.
 //! * [`Orchestrator::intent`] is persisted atomically whenever it changes.
 //! * On start-up the driver calls [`Orchestrator::boot`], executes its
 //!   fail-closed actions, and only reports `MullvadDaemonUp` (then
@@ -40,17 +43,23 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::mullvad::{
-    DaemonSettings, MullvadControl, MullvadError, RelayLocation, TunnelInfo, TunnelKind,
+    DaemonSettings, MeshConfig, MullvadControl, MullvadError, RelayLocation, TunnelInfo, TunnelKind,
 };
 use crate::persist::{INTENT_FILE, PROFILES_FILE, RULES_FILE, SETTINGS_FILE, Store};
-use crate::policy::{self, CheckResult, LiveVerifier, PolicyParams};
+use crate::policy::{self, CheckResult, LiveVerifier, Permits, PolicyParams};
 use crate::settings::{ServiceSettings, rules_doc};
-use crate::tailscale::{LocalApi, TailnetStatus, TailscaledControl};
+use crate::tailscale::{LocalApi, TailnetStatus, TailscaledControl, TailscaledError};
 
 /// Maximum notices kept in the state.
 const MAX_NOTICES: usize = 16;
 /// Input queue depth.
 const INPUT_QUEUE: usize = 256;
+/// How long a stopped tailscaled's interface may take to disappear.
+const IFACE_GONE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a started tailscaled's interface may take to appear.
+const IFACE_UP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interface polling interval.
+const IFACE_POLL: Duration = Duration::from_millis(100);
 
 /// Observations from the VPN-daemon connection watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +212,8 @@ pub enum Input {
         /// Attempt.
         attempt: u32,
     },
+    /// Re-assert a lockdown that could not be confirmed.
+    LockdownRetry,
     /// Periodic health check.
     HealthTick,
     /// Fresh tailnet status (`None` = LocalAPI unavailable).
@@ -211,8 +222,9 @@ pub enum Input {
     Network(Vec<ObservedLink>),
     /// Client command.
     Command(Command, oneshot::Sender<Result<Reply, CommandError>>),
-    /// Graceful shutdown; replies when done.
-    Shutdown(oneshot::Sender<()>),
+    /// Graceful shutdown; replies when done, with whether the VPN daemon was
+    /// confirmed to be in lockdown.
+    Shutdown(oneshot::Sender<bool>),
 }
 
 /// Everything clients can read, published after every change.
@@ -284,12 +296,15 @@ impl DriverHandle {
         self.events.subscribe()
     }
 
-    /// Requests graceful shutdown and waits for it.
-    pub async fn shutdown(&self) {
+    /// Requests graceful shutdown and waits for it. Returns `true` only if
+    /// the VPN daemon's lockdown was read back as on; otherwise the caller
+    /// must not stop that daemon gracefully (it could remove its firewall).
+    pub async fn shutdown(&self) -> bool {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(Input::Shutdown(tx)).await.is_ok() {
-            let _ = rx.await;
+        if self.tx.send(Input::Shutdown(tx)).await.is_err() {
+            return false;
         }
+        rx.await.unwrap_or(false)
     }
 }
 
@@ -330,6 +345,8 @@ pub struct Driver {
     store: Store,
     orch: Orchestrator,
     queue: VecDeque<Action>,
+    /// A shutdown that arrived while an action was in flight.
+    pending_shutdown: Option<oneshot::Sender<bool>>,
     rx: mpsc::Receiver<Input>,
     tx: mpsc::Sender<Input>,
     published_tx: watch::Sender<Arc<Published>>,
@@ -344,11 +361,30 @@ pub struct Driver {
     /// Hold the daemon in lockdown regardless of the user's setting (set by
     /// `HoldMullvadBlocked`/`ConnectMullvad`, cleared by `DisconnectMullvad`).
     hold_block: bool,
+    /// Lockdown was required and could not be set: nothing may be reported
+    /// as blocked until it is confirmed.
+    lockdown_unconfirmed: bool,
+    lockdown_attempt: u32,
+    lockdown_retry: Option<JoinHandle<()>>,
+    connect_deferred_for_lockdown: Option<bool>,
     daemon_connected: bool,
     daemon_up_reported: bool,
     daemon_settings: Option<DaemonSettings>,
     tunnel: TunnelInfo,
     tunnel_up_reported: bool,
+    /// Index of the interface our running tailscaled created; permits are
+    /// only ever issued for (and verified against) this one.
+    owned_iface: Option<u32>,
+    /// The last tailscaled stop failed: it may still be running. Until a
+    /// stop succeeds the mesh policy stays guard-only (never cleared, never
+    /// permitting) and lockdown is held.
+    stop_failed: bool,
+    /// A failed stop put up the containment and nothing has released it yet.
+    /// A later stop can succeed on any path, so this outlives `stop_failed`.
+    contained: bool,
+    /// A user disconnect withheld because lockdown could not be confirmed
+    /// while tailscaled might still be running.
+    disconnect_deferred: bool,
     tailnet: Option<TailnetStatus>,
     links: Vec<ObservedLink>,
     resolution: Option<Resolution>,
@@ -405,6 +441,7 @@ impl Driver {
             store,
             orch,
             queue: boot_actions.into(),
+            pending_shutdown: None,
             rx,
             tx: tx.clone(),
             published_tx,
@@ -415,11 +452,19 @@ impl Driver {
             rules,
             persisted_intent: intent,
             hold_block: false,
+            lockdown_unconfirmed: false,
+            lockdown_attempt: 0,
+            lockdown_retry: None,
+            connect_deferred_for_lockdown: None,
             daemon_connected: false,
             daemon_up_reported: false,
             daemon_settings: None,
             tunnel: TunnelInfo::unknown(),
             tunnel_up_reported: false,
+            owned_iface: None,
+            stop_failed: false,
+            contained: false,
+            disconnect_deferred: false,
             tailnet: None,
             links: Vec::new(),
             resolution: None,
@@ -457,8 +502,8 @@ impl Driver {
         self.publish();
         while let Some(input) = self.rx.recv().await {
             if let Input::Shutdown(done) = input {
-                self.shutdown().await;
-                let _ = done.send(());
+                let confirmed = self.shutdown().await;
+                let _ = done.send(confirmed);
                 return;
             }
             self.handle_input(input).await;
@@ -518,14 +563,20 @@ impl Driver {
             if let Some(ev) = self.execute(action).await {
                 self.feed(ev);
             }
+            if let Some(done) = self.pending_shutdown.take() {
+                self.queue.clear();
+                let confirmed = self.shutdown().await;
+                let _ = done.send(confirmed);
+                return true;
+            }
             self.publish();
             // Handle inputs that arrived meanwhile (except shutdown, which is
             // re-queued for the main loop).
             while let Ok(input) = self.rx.try_recv() {
                 if let Input::Shutdown(done) = input {
                     self.queue.clear();
-                    self.shutdown().await;
-                    let _ = done.send(());
+                    let confirmed = self.shutdown().await;
+                    let _ = done.send(confirmed);
                     return true;
                 }
                 self.handle_input(input).await;
@@ -549,30 +600,39 @@ impl Driver {
             Action::ConnectMullvad => {
                 // Block-when-disconnected is part of modes A–C.
                 self.hold_block = true;
-                self.assert_lockdown().await;
-                match self.deps.mullvad.connect_tunnel().await {
-                    Ok(()) => {
-                        self.notices.remove("vpn_connect_failed");
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "ConnectTunnel failed");
-                        self.notice(v1::Severity::Error, "vpn_connect_failed", &e.to_string());
-                    }
+                if !self.assert_lockdown().await {
+                    self.connect_deferred_for_lockdown = Some(false);
+                    return None;
                 }
+                self.connect_deferred_for_lockdown = None;
+                self.start_mullvad_tunnel(false).await;
                 None
             }
             Action::ReconnectMullvad => {
-                if let Err(e) = self.deps.mullvad.reconnect_tunnel().await {
-                    tracing::error!(error = %e, "ReconnectTunnel failed");
-                    self.notice(v1::Severity::Error, "vpn_connect_failed", &e.to_string());
+                self.hold_block = true;
+                if !self.assert_lockdown().await {
+                    self.connect_deferred_for_lockdown = Some(true);
+                    return None;
                 }
+                self.connect_deferred_for_lockdown = None;
+                self.start_mullvad_tunnel(true).await;
                 None
             }
             Action::DisconnectMullvad => {
+                self.connect_deferred_for_lockdown = None;
+                // With a tailscaled that may still be running, lockdown must
+                // be confirmed before the tunnel goes, and stays afterwards.
+                if self.stop_failed && !self.assert_lockdown().await {
+                    tracing::error!("keeping the tunnel: lockdown is not confirmed");
+                    self.disconnect_deferred = true;
+                    return None;
+                }
+                self.disconnect_deferred = false;
                 if let Err(e) = self.deps.mullvad.disconnect_tunnel().await {
                     tracing::error!(error = %e, "DisconnectTunnel failed");
                 }
-                self.hold_block = false;
+                self.hold_block = self.stop_failed;
+                self.contained = self.stop_failed;
                 self.assert_lockdown().await;
                 None
             }
@@ -580,9 +640,32 @@ impl Driver {
                 if generation != self.orch.generation() {
                     return None; // stale; the orchestrator would ignore it
                 }
-                let cfg = policy::mesh_config_for(mode, &self.cfg.policy);
-                match self.deps.mullvad.set_mesh_integration(cfg).await {
+                if let Some(why) = self.unsupported(mode) {
+                    // Persisted intent or any other path that got here: keep
+                    // the guard, stay blocked.
+                    self.apply_guard().await;
+                    self.notice(v1::Severity::Error, "mode_unsupported", why);
+                    return Some(Event::PolicyApplyFailed { generation });
+                }
+                self.notices.remove("mode_unsupported");
+                if self.stop_failed {
+                    self.apply_guard().await;
+                    return Some(Event::PolicyApplyFailed { generation });
+                }
+                // Phase one: guard and routing only. The interface does not
+                // exist yet, and the daemon rejects permits for a missing one.
+                let cfg = self.mesh_config(mode, Permits::None);
+                match self.deps.mullvad.set_mesh_integration(Some(cfg)).await {
                     Ok(()) => {
+                        // The guard is in place; anything still holding the
+                        // interface name is not ours and must never be
+                        // permitted.
+                        if let Err(why) = self.wait_interface_absent().await {
+                            tracing::error!(%why, "refusing the tailnet interface; failing closed");
+                            self.notice(v1::Severity::Error, "foreign_tailnet_interface", &why);
+                            return Some(Event::PolicyApplyFailed { generation });
+                        }
+                        self.notices.remove("foreign_tailnet_interface");
                         self.notices.remove("policy_apply_failed");
                         if self
                             .rules
@@ -610,45 +693,92 @@ impl Driver {
                 if generation != self.orch.generation() {
                     return None;
                 }
-                let checks = self.verify(mode).await;
-                let ok = policy::all_passed(&checks);
-                self.last_checks = checks;
-                if ok {
-                    self.notices.remove("policy_verify_failed");
+                if self.verify_step(mode, Permits::None, generation).await {
                     Some(Event::PolicyVerified { generation })
                 } else {
-                    let failed: Vec<&str> = self
-                        .last_checks
-                        .iter()
-                        .filter(|c| !c.passed)
-                        .map(|c| c.name)
-                        .collect();
-                    tracing::error!(?failed, %mode, generation, "policy verification failed; failing closed");
-                    self.notice(
-                        v1::Severity::Error,
-                        "policy_verify_failed",
-                        &format!("Policy verification failed: {}", failed.join(", ")),
-                    );
                     Some(Event::PolicyVerifyFailed { generation })
                 }
             }
-            Action::ClearMeshPolicy => {
-                if let Err(e) = self.deps.mullvad.set_mesh_integration(None).await {
-                    tracing::error!(error = %e, "failed to clear mesh policy");
-                    self.notice(v1::Severity::Warning, "mesh_clear_failed", &e.to_string());
+            Action::ApplyPermits { generation, mode } => {
+                if generation != self.orch.generation() || !self.orch.tailscaled_permitted() {
+                    return None;
+                }
+                let cfg = self.mesh_config(mode, Permits::Interface);
+                if !cfg.interface_name.is_empty() {
+                    match self.wait_interface_present().await {
+                        Ok(index) => self.owned_iface = Some(index),
+                        Err(why) => {
+                            tracing::error!(%why, "no tailnet interface to permit; failing closed");
+                            self.notice(v1::Severity::Error, "policy_apply_failed", &why);
+                            return Some(Event::PolicyApplyFailed { generation });
+                        }
+                    }
+                }
+                match self.deps.mullvad.set_mesh_integration(Some(cfg)).await {
+                    Ok(()) => {
+                        if policy::mode_has_permits(mode) {
+                            self.notices.remove("mode_limited");
+                        } else {
+                            self.notice(
+                                v1::Severity::Warning,
+                                "mode_limited",
+                                "Exit-node forwarding and tailnet access are not wired for this mode yet; tailnet traffic stays blocked.",
+                            );
+                        }
+                        Some(Event::PermitsApplied { generation })
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, %mode, generation, "permit apply failed; failing closed");
+                        self.notice(v1::Severity::Error, "policy_apply_failed", &e.to_string());
+                        Some(Event::PolicyApplyFailed { generation })
+                    }
+                }
+            }
+            Action::VerifyPermits { generation, mode } => {
+                if generation != self.orch.generation() {
+                    return None;
+                }
+                if self.verify_step(mode, Permits::Interface, generation).await {
+                    Some(Event::PermitsVerified { generation })
                 } else {
-                    self.notices.remove("mesh_clear_failed");
+                    Some(Event::PolicyVerifyFailed { generation })
+                }
+            }
+            Action::GuardMeshPolicy => {
+                self.apply_guard().await;
+                None
+            }
+            Action::ClearMeshPolicy => {
+                if self.stop_failed {
+                    // Removing the guard would expose a tailscaled that may
+                    // still be running.
+                    self.apply_guard().await;
+                } else {
+                    self.clear_mesh().await;
                 }
                 None
             }
             Action::StartTailscaled { generation } => {
                 // Defence in depth: never start tailscaled for a stale
                 // generation or when the orchestrator no longer permits it.
-                if generation != self.orch.generation() || !self.orch.tailscaled_permitted() {
+                if generation != self.orch.generation()
+                    || !self.orch.tailscaled_permitted()
+                    || self.stop_failed
+                {
                     tracing::warn!(generation, "refusing stale/unpermitted tailscaled start");
                     return Some(Event::TailscaledStartFailed { generation });
                 }
-                match self.deps.tailscaled.start().await {
+                // An interface that exists now would not be the one tailscaled
+                // creates, and must not be mistaken for it later.
+                if let Err(why) = self.wait_interface_absent().await {
+                    tracing::error!(%why, "not starting tailscaled");
+                    self.notice(v1::Severity::Error, "foreign_tailnet_interface", &why);
+                    return Some(Event::TailscaledStartFailed { generation });
+                }
+                let Some(result) = self.start_tailscaled(generation).await else {
+                    return Some(Event::TailscaledStartFailed { generation });
+                };
+                match result {
                     Ok(()) => {
                         self.notices.remove("tailscaled_start_failed");
                         Some(Event::TailscaledStarted { generation })
@@ -665,17 +795,7 @@ impl Driver {
                 }
             }
             Action::StopTailscaled => {
-                if let Err(e) = self.deps.tailscaled.stop().await {
-                    tracing::error!(error = %e, "CRITICAL: failed to stop tailscaled");
-                    self.notice(
-                        v1::Severity::Error,
-                        "tailscaled_stop_failed",
-                        &e.to_string(),
-                    );
-                } else {
-                    self.notices.remove("tailscaled_stop_failed");
-                }
-                self.tailnet = None;
+                self.stop_tailscaled().await;
                 None
             }
             Action::ScheduleRetry { attempt, delay_ms } => {
@@ -691,6 +811,93 @@ impl Driver {
                 self.cancel_retry();
                 None
             }
+        }
+    }
+
+    /// Starts tailscaled while still handling inputs. Returns `None` if the
+    /// start was cancelled, in which case tailscaled has been stopped again.
+    async fn start_tailscaled(&mut self, generation: u64) -> Option<Result<(), TailscaledError>> {
+        let tailscaled = Arc::clone(&self.deps.tailscaled);
+        let mut start = tailscaled.start();
+        loop {
+            let input = tokio::select! {
+                // Pending invalidations come before the start result.
+                biased;
+                Some(input) = self.rx.recv() => input,
+                result = &mut start => return Some(result),
+            };
+            if let Input::Shutdown(done) = input {
+                self.pending_shutdown = Some(done);
+                break;
+            }
+            // `handle_input` only feeds the orchestrator; the resulting
+            // actions queue up behind this one.
+            self.handle_input(input).await;
+            self.publish();
+            if generation != self.orch.generation() || !self.orch.tailscaled_permitted() {
+                break;
+            }
+        }
+        tracing::info!(generation, "cancelling the tailscaled start");
+        drop(start);
+        self.stop_tailscaled().await;
+        None
+    }
+
+    /// Stops tailscaled. A failure is contained (guard-only policy, lockdown
+    /// held) and remembered. Returns whether it is stopped.
+    async fn stop_tailscaled(&mut self) -> bool {
+        self.owned_iface = None;
+        self.tailnet = None;
+        match self.deps.tailscaled.stop().await {
+            Ok(()) => {
+                self.stop_failed = false;
+                self.notices.remove("tailscaled_stop_failed");
+                true
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "CRITICAL: failed to stop tailscaled");
+                self.notice(
+                    v1::Severity::Error,
+                    "tailscaled_stop_failed",
+                    &e.to_string(),
+                );
+                self.stop_failed = true;
+                self.contained = true;
+                self.hold_block = true;
+                self.assert_lockdown().await;
+                self.apply_guard().await;
+                false
+            }
+        }
+    }
+
+    async fn clear_mesh(&mut self) {
+        if let Err(e) = self.deps.mullvad.set_mesh_integration(None).await {
+            tracing::error!(error = %e, "failed to clear mesh policy");
+            self.notice(v1::Severity::Warning, "mesh_clear_failed", &e.to_string());
+        } else {
+            self.notices.remove("mesh_clear_failed");
+        }
+    }
+
+    /// Retries a failed tailscaled stop. Once tailscaled is stopped (by this
+    /// retry or any other path) while the user is disconnected, the
+    /// containment is released.
+    async fn retry_failed_stop(&mut self) {
+        if self.stop_failed && !self.stop_tailscaled().await {
+            return;
+        }
+        if self.contained && !self.orch.snapshot().want_connected {
+            self.contained = false;
+            self.clear_mesh().await;
+            if std::mem::take(&mut self.disconnect_deferred)
+                && let Err(e) = self.deps.mullvad.disconnect_tunnel().await
+            {
+                tracing::error!(error = %e, "DisconnectTunnel failed");
+            }
+            self.hold_block = false;
+            self.assert_lockdown().await;
         }
     }
 
@@ -714,6 +921,7 @@ impl Driver {
             .as_ref()
             .is_some_and(|s| s.lockdown_mode == want)
         {
+            self.clear_lockdown_alarm();
             return true;
         }
         match self.deps.mullvad.set_lockdown_mode(want).await {
@@ -721,17 +929,168 @@ impl Driver {
                 if let Some(s) = &mut self.daemon_settings {
                     s.lockdown_mode = want;
                 }
+                self.clear_lockdown_alarm();
                 true
             }
             Err(e) => {
                 tracing::error!(error = %e, want, "failed to set VPN daemon lockdown mode");
+                if want {
+                    self.lockdown_failed();
+                } else {
+                    // No block is wanted any more, so none is being claimed.
+                    self.clear_lockdown_alarm();
+                }
                 false
             }
         }
     }
 
-    async fn verify(&mut self, mode: RoutingMode) -> Vec<CheckResult> {
-        let expected = policy::mesh_config_for(mode, &self.cfg.policy);
+    async fn start_mullvad_tunnel(&mut self, reconnect: bool) {
+        let result = if reconnect {
+            self.deps.mullvad.reconnect_tunnel().await
+        } else {
+            self.deps.mullvad.connect_tunnel().await
+        };
+        match result {
+            Ok(()) => {
+                self.notices.remove("vpn_connect_failed");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, reconnect, "VPN tunnel request failed");
+                self.notice(v1::Severity::Error, "vpn_connect_failed", &e.to_string());
+            }
+        }
+    }
+
+    fn clear_lockdown_alarm(&mut self) {
+        self.lockdown_unconfirmed = false;
+        self.lockdown_attempt = 0;
+        if let Some(h) = self.lockdown_retry.take() {
+            h.abort();
+        }
+        self.notices.remove("lockdown_unconfirmed");
+    }
+
+    /// Records an unconfirmed block and schedules another attempt.
+    fn lockdown_failed(&mut self) {
+        self.lockdown_unconfirmed = true;
+        self.notice(
+            v1::Severity::Error,
+            "lockdown_unconfirmed",
+            "Could not confirm that the VPN daemon is blocking traffic; it may not be blocked. Retrying.",
+        );
+        if self.lockdown_retry.is_some() {
+            return;
+        }
+        self.lockdown_attempt = self.lockdown_attempt.saturating_add(1);
+        let delay = self.cfg.orchestrator.retry_delay_ms(self.lockdown_attempt);
+        let tx = self.tx.clone();
+        self.lockdown_retry = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let _ = tx.send(Input::LockdownRetry).await;
+        }));
+    }
+
+    fn mesh_config(&self, mode: RoutingMode, permits: Permits) -> MeshConfig {
+        policy::mesh_config_for(mode, &self.cfg.policy, permits)
+    }
+
+    /// Why `mode` with the current underlay option cannot be offered.
+    fn unsupported(&self, mode: RoutingMode) -> Option<&'static str> {
+        policy::unsupported_reason(mode, self.orch.c_direct_underlay())
+    }
+
+    /// Refuses to select an unsupported mode.
+    fn require_supported(&self, mode: RoutingMode) -> Result<(), CommandError> {
+        match self.unsupported(mode) {
+            None => Ok(()),
+            Some(why) => Err(CommandError::FailedPrecondition(why.into())),
+        }
+    }
+
+    /// Withdraws all permits while keeping the tailnet guard and routing.
+    /// Returns whether the daemon accepted it.
+    async fn apply_guard(&mut self) -> bool {
+        // Independent of the mode: the guard has no interface and no permits.
+        let cfg = self.mesh_config(self.orch.mode(), Permits::None);
+        match self.deps.mullvad.set_mesh_integration(Some(cfg)).await {
+            Ok(()) => {
+                self.notices.remove("mesh_guard_failed");
+                true
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to withdraw the tailnet permits");
+                self.notice(v1::Severity::Error, "mesh_guard_failed", &e.to_string());
+                false
+            }
+        }
+    }
+
+    /// Waits for the tailnet interface name to be free.
+    async fn wait_interface_absent(&self) -> Result<(), String> {
+        let name = &self.cfg.policy.interface;
+        let deadline = tokio::time::Instant::now() + IFACE_GONE_TIMEOUT;
+        loop {
+            match self.deps.verifier.interface_index(name).await? {
+                None => return Ok(()),
+                Some(_) if tokio::time::Instant::now() >= deadline => {
+                    return Err(format!(
+                        "interface {name} already exists and is not owned by Burrow"
+                    ));
+                }
+                Some(_) => tokio::time::sleep(IFACE_POLL).await,
+            }
+        }
+    }
+
+    /// Waits for the interface of the just-started tailscaled.
+    async fn wait_interface_present(&self) -> Result<u32, String> {
+        let name = &self.cfg.policy.interface;
+        let deadline = tokio::time::Instant::now() + IFACE_UP_TIMEOUT;
+        loop {
+            if !self.deps.tailscaled.is_running() {
+                return Err("tailscaled is not running".into());
+            }
+            match self.deps.verifier.interface_index(name).await? {
+                Some(index) => return Ok(index),
+                None if tokio::time::Instant::now() >= deadline => {
+                    return Err(format!("tailscaled did not create interface {name}"));
+                }
+                None => tokio::time::sleep(IFACE_POLL).await,
+            }
+        }
+    }
+
+    /// Runs the verification for one pipeline step and records the results.
+    async fn verify_step(&mut self, mode: RoutingMode, permits: Permits, generation: u64) -> bool {
+        let expected = self.mesh_config(mode, permits);
+        let checks = self.verify(mode, Some(expected)).await;
+        let ok = policy::all_passed(&checks);
+        self.last_checks = checks;
+        if ok {
+            self.notices.remove("policy_verify_failed");
+        } else {
+            let failed: Vec<&str> = self
+                .last_checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name)
+                .collect();
+            tracing::error!(?failed, %mode, generation, "policy verification failed; failing closed");
+            self.notice(
+                v1::Severity::Error,
+                "policy_verify_failed",
+                &format!("Policy verification failed: {}", failed.join(", ")),
+            );
+        }
+        ok
+    }
+
+    async fn verify(
+        &mut self,
+        mode: RoutingMode,
+        expected: Option<MeshConfig>,
+    ) -> Vec<CheckResult> {
         let mesh = self
             .deps
             .mullvad
@@ -758,6 +1117,25 @@ impl Driver {
             tunnel.as_ref().map_err(Clone::clone),
             lockdown,
         );
+        // Permits are bound to one interface; it must still be the one our
+        // tailscaled created.
+        if let Some(name) = expected
+            .as_ref()
+            .map(|c| c.interface_name.as_str())
+            .filter(|n| !n.is_empty())
+        {
+            let current = self.deps.verifier.interface_index(name).await;
+            checks.push(match (current, self.owned_iface) {
+                (Ok(Some(now)), Some(ours)) if now == ours && self.deps.tailscaled.is_running() => {
+                    CheckResult::pass("tailnet_interface", format!("{name} is ours"))
+                }
+                (Err(e), _) => CheckResult::fail("tailnet_interface", e),
+                _ => CheckResult::fail(
+                    "tailnet_interface",
+                    format!("{name} is not the interface Burrow's tailscaled created"),
+                ),
+            });
+        }
         checks.extend(self.deps.verifier.check(mode, expected).await);
         checks
     }
@@ -777,6 +1155,17 @@ impl Driver {
                 self.feed(Event::RetryTimerFired { attempt });
             }
             Input::HealthTick => self.on_health_tick().await,
+            Input::LockdownRetry => {
+                self.lockdown_retry = None;
+                if self.lockdown_unconfirmed {
+                    if self.assert_lockdown().await
+                        && let Some(reconnect) = self.connect_deferred_for_lockdown.take()
+                    {
+                        self.start_mullvad_tunnel(reconnect).await;
+                    }
+                    self.try_report_daemon_up().await;
+                }
+            }
             Input::TailnetStatus(s) => self.tailnet = s.map(|b| *b),
             Input::Network(links) => self.on_network(links).await,
             Input::Command(c, reply) => {
@@ -788,8 +1177,8 @@ impl Driver {
             Input::Shutdown(done) => {
                 // Only reachable through `handle_input` callers that do not
                 // special-case shutdown; handle it anyway.
-                self.shutdown().await;
-                let _ = done.send(());
+                let confirmed = self.shutdown().await;
+                let _ = done.send(confirmed);
             }
         }
     }
@@ -817,6 +1206,8 @@ impl Driver {
                 self.daemon_settings = Some(s);
                 if drifted {
                     tracing::warn!("VPN daemon lockdown was turned off externally; re-asserting");
+                }
+                if drifted || self.lockdown_unconfirmed {
                     self.assert_lockdown().await;
                 }
             }
@@ -870,7 +1261,19 @@ impl Driver {
     }
 
     async fn on_health_tick(&mut self) {
+        self.retry_failed_stop().await;
+        if self.hold_block {
+            self.assert_lockdown().await;
+        }
         self.try_report_daemon_up().await;
+        // A tailscaled the current state does not permit (left over or
+        // started behind our back) is stopped.
+        if !self.stop_failed
+            && !self.orch.snapshot().tailscaled_permitted
+            && self.deps.tailscaled.is_running()
+        {
+            self.feed(Event::TailscaledObservedRunning);
+        }
         let snap = self.orch.snapshot();
         if snap.phase != Phase::Active {
             return;
@@ -879,7 +1282,8 @@ impl Driver {
             self.feed(Event::TailscaledExited);
             return;
         }
-        let checks = self.verify(snap.mode).await;
+        let expected = self.mesh_config(snap.mode, Permits::Interface);
+        let checks = self.verify(snap.mode, Some(expected)).await;
         let ok = policy::all_passed(&checks);
         self.last_checks = checks;
         if ok {
@@ -913,18 +1317,21 @@ impl Driver {
         let resolution = self.profiles.resolve(&self.links, lockdown);
         if self.settings.auto_apply_network_profiles {
             self.manual_selection = false;
-            if resolution.mode != self.orch.mode()
-                && let Some(rej) = self.feed(Event::ModeChangeRequested {
-                    mode: resolution.mode,
-                    confirmed_weaker: resolution.confirmed(),
-                })
-            {
-                tracing::warn!(error = %rej, "network profile mode not applied");
-                self.notice(
-                    v1::Severity::Warning,
-                    "profile_not_applied",
-                    &rej.to_string(),
-                );
+            if resolution.mode != self.orch.mode() {
+                // An unsupported profile mode leaves the current one in place.
+                let refused = match self.unsupported(resolution.mode) {
+                    Some(why) => Some(why.to_owned()),
+                    None => self
+                        .feed(Event::ModeChangeRequested {
+                            mode: resolution.mode,
+                            confirmed_weaker: resolution.confirmed(),
+                        })
+                        .map(|r| r.to_string()),
+                };
+                if let Some(why) = refused {
+                    tracing::warn!(%why, "network profile mode not applied");
+                    self.notice(v1::Severity::Warning, "profile_not_applied", &why);
+                }
             }
             if resolution.protocol != self.settings.protocol {
                 match self.deps.mullvad.set_protocol(resolution.protocol).await {
@@ -960,6 +1367,7 @@ impl Driver {
                 mode,
                 confirmed_weaker,
             } => {
+                self.require_supported(mode.unwrap_or_else(|| self.orch.mode()))?;
                 if mode.is_some() {
                     self.manual_selection = true;
                 }
@@ -979,6 +1387,7 @@ impl Driver {
                 mode,
                 confirmed_weaker,
             } => {
+                self.require_supported(mode)?;
                 self.manual_selection = true;
                 self.request(Event::ModeChangeRequested {
                     mode,
@@ -1057,8 +1466,16 @@ impl Driver {
             }
             Command::RunLeakCheck => {
                 let mode = self.orch.mode();
-                let mut checks = self.verify(mode).await;
                 let phase = self.orch.phase();
+                let expected = if phase == Phase::Active {
+                    Some(self.mesh_config(mode, Permits::Interface))
+                } else {
+                    self.orch
+                        .snapshot()
+                        .want_connected
+                        .then(|| self.mesh_config(mode, Permits::None))
+                };
+                let mut checks = self.verify(mode, expected).await;
                 checks.insert(
                     0,
                     if phase == Phase::Active {
@@ -1115,6 +1532,11 @@ impl Driver {
                     "lockdown is mandatory in Mode A".into(),
                 ));
             }
+        }
+        if let Some(m) = p.default_mode
+            && m != snap.mode
+        {
+            self.require_supported(m)?;
         }
         let lockdown_after = p.lockdown_enabled.unwrap_or(snap.lockdown_enabled);
         if let Some(m) = p.default_mode
@@ -1206,18 +1628,30 @@ impl Driver {
 
     /// Graceful shutdown: stop tailscaled, keep the VPN daemon blocking.
     /// The intent is kept so the next start resumes (fail-closed boot).
-    async fn shutdown(&mut self) {
+    /// Returns whether lockdown was confirmed by reading it back.
+    async fn shutdown(&mut self) -> bool {
         tracing::info!("shutting down: stopping tailscaled and holding the VPN daemon blocked");
         self.cancel_retry();
-        if let Err(e) = self.deps.tailscaled.stop().await {
-            tracing::error!(error = %e, "failed to stop tailscaled during shutdown");
+        let stopped = self.stop_tailscaled().await;
+        // Withdraw the permits so the daemon does not persist them for an
+        // interface that is gone.
+        if stopped && self.orch.snapshot().want_connected {
+            self.apply_guard().await;
         }
         self.hold_block = true;
         // Force the RPC even if the cached settings say lockdown is on.
         if let Err(e) = self.deps.mullvad.set_lockdown_mode(true).await {
             tracing::error!(error = %e, "could not put the VPN daemon into lockdown during shutdown");
         }
+        let confirmed = match self.deps.mullvad.settings().await {
+            Ok(s) => s.lockdown_mode,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read back the VPN daemon settings");
+                false
+            }
+        };
         self.persist_intent();
+        confirmed
     }
 
     // -----------------------------------------------------------------------
@@ -1305,13 +1739,31 @@ impl Driver {
                 ),
             });
         }
+        let mut phase = v1::OrchestratorPhase::from(snap.phase);
+        let mut protection = v1::ProtectionStatus::from(snap.protection);
+        let mut block_reason = block_reason_to_proto(snap.phase);
+        if self.stop_failed && protection == v1::ProtectionStatus::Disconnected {
+            // Lockdown is held regardless of the user's setting.
+            protection = v1::ProtectionStatus::Blocked;
+        }
+        if self.lockdown_unconfirmed
+            && matches!(
+                protection,
+                v1::ProtectionStatus::Blocked | v1::ProtectionStatus::Transitioning
+            )
+        {
+            // Never claim a block that was not confirmed.
+            phase = v1::OrchestratorPhase::Unspecified;
+            protection = v1::ProtectionStatus::Unspecified;
+            block_reason = v1::BlockReason::Unspecified;
+        }
         v1::State {
             revision: self.revision,
             updated_at: None,
             target_mode: v1::RoutingMode::from(snap.mode).into(),
-            phase: v1::OrchestratorPhase::from(snap.phase).into(),
-            protection: v1::ProtectionStatus::from(snap.protection).into(),
-            block_reason: block_reason_to_proto(snap.phase).into(),
+            phase: phase.into(),
+            protection: protection.into(),
+            block_reason: block_reason.into(),
             tunnel: Some(v1::TunnelState {
                 kind: tunnel_kind.into(),
                 location: self.tunnel.location.as_ref().map(RelayLocation::to_proto),
@@ -1344,12 +1796,29 @@ impl Driver {
         }
     }
 
+    /// Publishes the current view. Watchers are only woken, and events only
+    /// emitted, when something they can read has changed.
     fn publish(&mut self) {
         let mut state = self.build_state();
-        let changed = self.last_state.as_ref() != Some(&state);
+        // The revision counts changes, so it is not itself compared.
+        let comparable = v1::State {
+            revision: 0,
+            ..state.clone()
+        };
+        let changed = self.last_state.as_ref() != Some(&comparable);
+        let observed_ssids: Vec<String> = self
+            .links
+            .iter()
+            .filter_map(|l| match l {
+                ObservedLink::Wifi { ssid: Some(b) } => {
+                    std::str::from_utf8(b).ok().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
         if changed {
             let prev_phase = self.last_state.as_ref().map(|s| (s.phase, s.block_reason));
-            self.last_state = Some(state.clone());
+            self.last_state = Some(comparable);
             self.revision += 1;
             state.revision = self.revision;
             state.updated_at = Some(now_ts());
@@ -1365,18 +1834,20 @@ impl Driver {
                 state: Some(state.clone()),
             }));
         } else {
-            state = self.published_tx.borrow().state.clone();
+            let current = self.published_tx.borrow();
+            if current.snapshot == self.orch.snapshot()
+                && current.settings == self.settings
+                && current.profiles == self.profiles
+                && current.rules == self.rules
+                && current.tailnet == self.tailnet
+                && current.tunnel == self.tunnel
+                && current.last_checks == self.last_checks
+                && current.observed_ssids == observed_ssids
+            {
+                return;
+            }
+            state = current.state.clone();
         }
-        let observed_ssids = self
-            .links
-            .iter()
-            .filter_map(|l| match l {
-                ObservedLink::Wifi { ssid: Some(b) } => {
-                    std::str::from_utf8(b).ok().map(str::to_owned)
-                }
-                _ => None,
-            })
-            .collect();
         self.published_tx.send_replace(Arc::new(Published {
             state,
             snapshot: self.orch.snapshot(),

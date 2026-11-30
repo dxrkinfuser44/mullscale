@@ -9,6 +9,7 @@ use gpui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window
 use crate::commands::{REASON_D_ONBOARDING, UiCommand};
 use crate::forms::{Availability, ONBOARDING_STEPS};
 use crate::state::{AppAction, ServiceHealth, StatusTone, default_settings};
+use crate::text::{escape_untrusted_text, login_url_host};
 use crate::theme::{ThemePalette, space};
 use crate::ui::{self, ButtonKind};
 use crate::views::{BurrowApp, onboarding_traces, widgets};
@@ -204,7 +205,7 @@ pub fn render(
                 .vm
                 .tailnet_auth_url
                 .clone()
-                .filter(|u| u.starts_with("https://"));
+                .filter(|u| login_url_host(u).is_some());
             let open = auth.clone().map(|u| {
                 ui::button(
                     "onb-open-login",
@@ -247,7 +248,13 @@ pub fn render(
                             .child(login)
                             .children(open),
                     )
-                    .when_some(auth, |d, u| d.child(div().pl(indent).child(ui::code(palette, u))))
+                    .when_some(auth, |d, u| {
+                        let host = login_url_host(&u).unwrap_or_default();
+                        d.child(div().pl(indent).child(ui::code(
+                            palette,
+                            format!("Opens {host}: {}", escape_untrusted_text(&u)),
+                        )))
+                    })
                     .when(!enabled, |d| {
                         d.child(div().pl(indent).child(ui::message(
                             palette,

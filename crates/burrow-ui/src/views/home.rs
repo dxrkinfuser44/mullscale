@@ -36,7 +36,36 @@ fn hero_state_word(app: &BurrowApp, summary: &SecuritySummary) -> &'static str {
         Some(v1::ProtectionStatus::Transitioning) => "Securing",
         Some(v1::ProtectionStatus::Blocked) => "Blocked",
         Some(v1::ProtectionStatus::Disconnected) => "Disconnected",
-        _ => "Status unknown",
+        // Installed apps: say what the VPN app reports, never "protected".
+        // Kept short: the cover type wraps mid-word beyond this.
+        Some(v1::ProtectionStatus::Unmanaged) => {
+            let kind = app.vm.service_state.tunnel.as_ref().map_or(0, |t| t.kind);
+            match v1::TunnelStateKind::try_from(kind) {
+                Ok(v1::TunnelStateKind::Connected) => "VPN on",
+                Ok(v1::TunnelStateKind::Disconnected) => "VPN off",
+                Ok(v1::TunnelStateKind::Connecting) => "Connecting",
+                Ok(v1::TunnelStateKind::Disconnecting) => "Stopping",
+                Ok(v1::TunnelStateKind::Error) => "VPN error",
+                _ => "Unknown",
+            }
+        }
+        _ => "Unknown",
+    }
+}
+
+/// The tailnet name, stepped down when long; never wraps mid-word.
+fn mesh_name(palette: &ThemePalette, mut text: String) -> Div {
+    // GPUI's ellipsis collapses to nothing in this column, so shorten here.
+    const MAX: usize = 34;
+    let count = text.chars().count();
+    if count > MAX {
+        text = text.chars().take(MAX - 1).chain(['…']).collect();
+    }
+    let value = ui::value_serif(palette, text);
+    if count > 16 {
+        value.text_size(px(22.0)).line_height(px(32.0))
+    } else {
+        value
     }
 }
 
@@ -99,11 +128,11 @@ pub fn render(
         escape_untrusted_text(&tunnel.relay_hostname)
     };
     let tailnet = state.tailnet.clone().unwrap_or_default();
-    let self_ips = if tailnet.self_addresses.is_empty() {
-        "—".to_string()
-    } else {
-        tailnet.self_addresses.join(" / ")
-    };
+    // One address only: both families do not fit the column.
+    let self_ips = tailnet
+        .self_addresses
+        .first()
+        .map_or_else(|| "—".to_string(), |a| escape_untrusted_text(a));
     let action = if enabled {
         ui::button(
             "home-connect",
@@ -139,8 +168,11 @@ pub fn render(
     let torus = app.render_metal_object(MetalObjectKind::Torus, hero_h, hero_opacity, window);
     let state_word = hero_state_word(app, summary);
     let tone = summary.protection_badge.tone;
+    let unmanaged = protection(&state) == Some(v1::ProtectionStatus::Unmanaged);
     let status_line = if !enabled {
         "burrow-service is unreachable; controls are locked.".to_string()
+    } else if unmanaged {
+        "Using your installed apps. Burrow does not verify protection.".to_string()
     } else if let Some(m) = mode {
         format!(
             "Mode {} - {}. Ctrl+Shift+C toggles.",
@@ -342,7 +374,7 @@ pub fn render(
             "TAILNET MESH",
             Some(view_peers.into_any_element()),
         ))
-        .child(ui::value_serif(
+        .child(mesh_name(
             palette,
             if tailnet.tailnet_name.is_empty() {
                 "Not joined".to_string()

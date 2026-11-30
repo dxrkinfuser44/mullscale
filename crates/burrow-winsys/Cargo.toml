@@ -1,6 +1,6 @@
 [package]
 name = "burrow-winsys"
-description = "Minimal, audited Windows FFI shim for burrow-service (named-pipe DACL and client identity)"
+description = "Minimal, audited Windows FFI shim for Burrow (named-pipe DACL, client identity, server verification)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 
 # This is the one crate allowed to contain `unsafe` (see root Cargo.toml):
 # every block carries a `// SAFETY:` comment and is confined to this crate.

@@ -2,7 +2,7 @@ Source: burrow
 Section: net
 Priority: optional
 Maintainer: Burrow Maintainers <maintainers@burrow.example>
-Build-Depends: debhelper-compat (= 13), dh-sequence-systemd, cargo, rustc, pkg-config, python3
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config, python3
 Standards-Version: 4.6.2
 Homepage: https://github.com/mullscale/mullscale
 Rules-Requires-Root: no

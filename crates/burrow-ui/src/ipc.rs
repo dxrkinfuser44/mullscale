@@ -124,36 +124,28 @@ pub async fn connect_channel(endpoint: &IpcEndpoint) -> Result<Channel, String> 
     let ep = Endpoint::try_from("http://burrow.local").map_err(|e| e.to_string())?;
     let target = endpoint.clone();
 
+    // The server is verified inside the connector, so nothing is sent to an
+    // impostor (it shows as disconnected) and reconnects are checked again.
     ep.connect_with_connector(service_fn(move |_: Uri| {
         let target = target.clone();
         async move {
-            match target {
-                #[cfg(windows)]
-                IpcEndpoint::NamedPipe(pipe_name) => {
-                    let client =
-                        tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)?;
-                    Ok::<_, std::io::Error>(TokioIo::new(client))
+            let path = match target {
+                IpcEndpoint::NamedPipe(name) if cfg!(windows) => PathBuf::from(name),
+                IpcEndpoint::UnixSocket(path) if cfg!(unix) => path,
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "this endpoint type is not supported on this platform",
+                    ));
                 }
-                #[cfg(not(windows))]
-                IpcEndpoint::NamedPipe(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "named pipes are only supported on Windows",
-                )),
-                #[cfg(unix)]
-                IpcEndpoint::UnixSocket(path) => {
-                    let stream = tokio::net::UnixStream::connect(&path).await?;
-                    Ok::<_, std::io::Error>(TokioIo::new(stream))
-                }
-                #[cfg(not(unix))]
-                IpcEndpoint::UnixSocket(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "unix sockets are only supported on Unix platforms",
-                )),
-            }
+            };
+            burrow_proto::endpoint::connect_local(&path)
+                .await
+                .map(TokioIo::new)
         }
     }))
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| burrow_proto::endpoint::error_chain(&e))
 }
 
 /// Update sender that also wakes the UI thread, so the UI never has to poll
@@ -195,7 +187,7 @@ impl IpcServiceHandle {
             .name("burrow-ui-ipc".to_string())
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(1)
                     .enable_all()
                     .build()
                 {
@@ -270,7 +262,8 @@ async fn run_ipc_loop(
                 backoff = INITIAL_BACKOFF;
                 attempt = 0;
                 let _ = updates_tx.send(IpcUpdate::ConnectionStatus(IpcConnectionState::Connected));
-                let mut client = BurrowClient::new(channel);
+                let mut client = BurrowClient::new(channel)
+                    .max_decoding_message_size(burrow_proto::MAX_RESPONSE_BYTES);
                 fetch_snapshot(&mut client, &updates_tx).await;
                 drive_connected_session(&mut client, &mut cmd_rx, &updates_tx).await
             }
@@ -731,6 +724,34 @@ mod tests {
             describe_status("Set exit node", &s),
             "Set exit node failed — FAILED PRECONDITION: a tailnet exit node can only be used in Mode D"
         );
+    }
+
+    /// A pipe served by an unprivileged user is refused and gets no bytes.
+    #[cfg(windows)]
+    #[test]
+    fn unprivileged_pipe_server_receives_nothing() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let name = format!(r"\\.\pipe\burrow-ui-test-squat-{}", std::process::id());
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+                .expect("pipe");
+            let error = connect_channel(&IpcEndpoint::NamedPipe(name))
+                .await
+                .expect_err("an unverified server must be refused");
+            assert!(error.contains("refusing to talk to"), "{error}");
+            // The client may already have closed its end.
+            let _ = server.connect().await;
+            let mut received = Vec::new();
+            let _ = server.read_to_end(&mut received).await;
+            assert!(received.is_empty(), "{received:?}");
+        });
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! Uplink and Wi-Fi SSID observation (feeds `ProfileSet::resolve`).
 //!
-//! The active uplinks are the devices of the main table's default routes
-//! (`ip -j route show default`, v4 and v6). Each is classified as Wi-Fi
-//! (with its SSID from `iw dev`) or other. Works with NetworkManager, iwd,
-//! wpa_supplicant and systemd-networkd alike since it reads kernel/nl80211
-//! state rather than a particular manager's D-Bus API.
+//! The active uplinks are the devices of the default routes, read straight
+//! from `/proc/net/route` and `/proc/net/ipv6_route` (no process spawn). Each
+//! is classified as Wi-Fi or other by sysfs (`/sys/class/net/<dev>/wireless`);
+//! `iw dev` runs only when an uplink is wireless, to read its SSID. Works
+//! with NetworkManager, iwd, wpa_supplicant and systemd-networkd alike since
+//! it reads kernel/nl80211 state rather than a particular manager's D-Bus
+//! API.
 //!
 //! The SSID only selects a *profile*; it never changes lockdown and unknown
 //! or odd input resolves to the default (Mode A, strongest) in burrow-core.
@@ -12,27 +14,60 @@
 use std::collections::BTreeMap;
 
 use burrow_core::profile::ObservedLink;
-use serde_json::Value;
 
 /// Interfaces that are never uplinks (our own tunnels).
 fn is_tunnel_interface(name: &str, tailnet_if: &str) -> bool {
     name == tailnet_if || name.starts_with("wg") || name.starts_with("tun") || name == "lo"
 }
 
-/// Default-route devices from `ip -j route show default` output.
-pub fn parse_default_route_devs(json: &[u8]) -> Result<Vec<String>, String> {
-    let v: Value = serde_json::from_slice(json).map_err(|_| "unparsable `ip -j route` output")?;
-    let arr = v.as_array().ok_or("`ip -j route` output is not an array")?;
+const RTF_UP: u32 = 0x0001;
+const RTF_REJECT: u32 = 0x0200;
+
+fn push_dev(devs: &mut Vec<String>, d: &str) {
+    if crate::config::valid_ifname(d) && !devs.iter().any(|x| x == d) {
+        devs.push(d.to_owned());
+    }
+}
+
+/// Default-route devices from `/proc/net/route` (IPv4, main table).
+/// Columns: `Iface Destination Gateway Flags RefCnt Use Metric Mask ...`
+/// with hex fields. Unparsable lines are skipped.
+pub fn parse_proc_net_route(text: &str) -> Vec<String> {
     let mut devs = Vec::new();
-    for r in arr {
-        if let Some(d) = r.get("dev").and_then(Value::as_str)
-            && crate::config::valid_ifname(d)
-            && !devs.iter().any(|x| x == d)
-        {
-            devs.push(d.to_owned());
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 8 {
+            continue;
+        }
+        let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
+        let is_default =
+            u32::from_str_radix(f[1], 16) == Ok(0) && u32::from_str_radix(f[7], 16) == Ok(0);
+        if is_default && flags & RTF_UP != 0 && flags & RTF_REJECT == 0 {
+            push_dev(&mut devs, f[0]);
         }
     }
-    Ok(devs)
+    devs
+}
+
+/// Default-route devices from `/proc/net/ipv6_route`. Columns: `dest plen
+/// src splen nexthop metric refcnt use flags iface`, hex, no header.
+pub fn parse_proc_ipv6_route(text: &str) -> Vec<String> {
+    const ZERO: &str = "00000000000000000000000000000000";
+    let mut devs = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 {
+            continue;
+        }
+        let flags = u32::from_str_radix(f[8], 16).unwrap_or(0);
+        let is_default = f[0] == ZERO
+            && u32::from_str_radix(f[1], 16) == Ok(0)
+            && u32::from_str_radix(f[3], 16) == Ok(0);
+        if is_default && flags & RTF_UP != 0 && flags & RTF_REJECT == 0 {
+            push_dev(&mut devs, f[9]);
+        }
+    }
+    devs
 }
 
 /// Unescapes `iw`'s SSID printing (`\xNN` for non-printable bytes, `\\`).
@@ -106,7 +141,8 @@ pub fn classify(
 }
 
 /// Reads the current uplinks (Linux). Any failure yields an empty list,
-/// which resolves to the default (Mode A, strongest).
+/// which resolves to the default (Mode A, strongest). No process is spawned
+/// unless an uplink is wireless.
 #[cfg(target_os = "linux")]
 pub async fn observe(tailnet_if: &str) -> Vec<ObservedLink> {
     async fn run(bin: &str, args: &[&str]) -> Option<Vec<u8>> {
@@ -124,20 +160,36 @@ pub async fn observe(tailnet_if: &str) -> Vec<ObservedLink> {
         }
     }
     let mut devs = Vec::new();
-    for fam in ["-4", "-6"] {
-        if let Some(o) = run("ip", &["-j", fam, "route", "show", "default"]).await {
-            for d in parse_default_route_devs(&o).unwrap_or_default() {
-                if !devs.contains(&d) {
-                    devs.push(d);
-                }
+    if let Ok(t) = tokio::fs::read_to_string("/proc/net/route").await {
+        devs = parse_proc_net_route(&t);
+    }
+    if let Ok(t) = tokio::fs::read_to_string("/proc/net/ipv6_route").await {
+        for d in parse_proc_ipv6_route(&t) {
+            if !devs.contains(&d) {
+                devs.push(d);
             }
         }
     }
-    let wireless = match run("iw", &["dev"]).await {
-        Some(o) => parse_iw_dev(&String::from_utf8_lossy(&o)),
-        // Without `iw` we cannot tell Wi-Fi from wired: report "other",
-        // which resolves to the default.
-        None => BTreeMap::new(),
+    let mut any_wireless = false;
+    for d in &devs {
+        if !is_tunnel_interface(d, tailnet_if)
+            && tokio::fs::try_exists(format!("/sys/class/net/{d}/wireless"))
+                .await
+                .unwrap_or(false)
+        {
+            any_wireless = true;
+            break;
+        }
+    }
+    let wireless = if any_wireless {
+        match run("iw", &["dev"]).await {
+            Some(o) => parse_iw_dev(&String::from_utf8_lossy(&o)),
+            // Without `iw` we cannot read the SSID: report "other", which
+            // resolves to the default.
+            None => BTreeMap::new(),
+        }
+    } else {
+        BTreeMap::new()
     };
     classify(&devs, &wireless, tailnet_if)
 }
@@ -195,14 +247,11 @@ phy#1
 
     #[test]
     fn classifies_uplinks() {
-        let devs = parse_default_route_devs(
-            br#"[{"dst":"default","gateway":"192.0.2.1","dev":"wlp2s0","protocol":"dhcp"},
-                 {"dst":"default","dev":"enp1s0"},
-                 {"dst":"default","dev":"wg0-mullvad"},
-                 {"dst":"default","dev":"bad/name"}]"#,
-        )
-        .unwrap();
-        assert_eq!(devs, vec!["wlp2s0", "enp1s0", "wg0-mullvad"]);
+        let devs = vec![
+            "wlp2s0".to_owned(),
+            "enp1s0".to_owned(),
+            "wg0-mullvad".to_owned(),
+        ];
         let links = classify(&devs, &parse_iw_dev(IW), "tailscale0");
         assert_eq!(
             links,
@@ -213,6 +262,40 @@ phy#1
                 ObservedLink::Other
             ]
         );
-        assert!(parse_default_route_devs(b"nope").is_err());
+    }
+
+    const ROUTE4: &str = "Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+wlp2s0	00000000	0102A8C0	0003	0	0	600	00000000	0	0	0
+wlp2s0	0002A8C0	00000000	0001	0	0	600	00FFFFFF	0	0	0
+enp1s0	00000000	0100000A	0003	0	0	100	00000000	0	0	0
+down0	00000000	0100000A	0002	0	0	100	00000000	0	0	0
+rej0	00000000	00000000	0201	0	0	100	00000000	0	0	0
+bad/n	00000000	0100000A	0003	0	0	100	00000000	0	0	0
+short line
+";
+
+    const ROUTE6: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00450003 wlp2s0
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 wlp2s0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000400 00000001 00000000 00450003 wlp2s0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000003 00000100 00000001 00000000 00450003 tailscale0
+";
+
+    #[test]
+    fn parses_proc_routes() {
+        assert_eq!(parse_proc_net_route(ROUTE4), vec!["wlp2s0", "enp1s0"]);
+        assert_eq!(parse_proc_ipv6_route(ROUTE6), vec!["wlp2s0", "tailscale0"]);
+        assert!(parse_proc_net_route("").is_empty());
+        assert!(
+            parse_proc_ipv6_route(
+                "garbage
+"
+            )
+            .is_empty()
+        );
+        // Tunnels are dropped by classification, not parsing.
+        let devs = parse_proc_ipv6_route(ROUTE6);
+        let links = classify(&devs, &BTreeMap::new(), "tailscale0");
+        assert_eq!(links, vec![ObservedLink::Other]);
     }
 }

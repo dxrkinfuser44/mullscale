@@ -4,6 +4,7 @@
 //! initial focus goes to the safest control and `Esc` = Cancel.
 
 use burrow_core::mode::RoutingMode;
+use burrow_proto::v1;
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
@@ -123,6 +124,25 @@ fn confirm(
     .into_any_element()
 }
 
+/// Picker row text. Host name and OS both come from the tailnet: escaped.
+fn exit_peer_label(peer: &v1::TailnetPeer, selected: bool) -> String {
+    format!(
+        "{} {} · {} · {}",
+        if selected { "◉" } else { "○" },
+        escape_untrusted_text(&peer.hostname),
+        if peer.os.is_empty() {
+            "?".to_string()
+        } else {
+            escape_untrusted_text(&peer.os)
+        },
+        if peer.online {
+            "● online"
+        } else {
+            "○ offline"
+        }
+    )
+}
+
 fn exit_picker(
     app: &mut BurrowApp,
     palette: &ThemePalette,
@@ -157,21 +177,7 @@ fn exit_picker(
         {
             let sel = p.selected.as_deref() == Some(peer.id.as_str());
             let id = peer.id.clone();
-            let label = format!(
-                "{} {} · {} · {}",
-                if sel { "◉" } else { "○" },
-                escape_untrusted_text(&peer.hostname),
-                if peer.os.is_empty() {
-                    "?"
-                } else {
-                    peer.os.as_str()
-                },
-                if peer.online {
-                    "● online"
-                } else {
-                    "○ offline"
-                }
-            );
+            let label = exit_peer_label(peer, sel);
             list = list.child(
                 ui::button(
                     SharedString::from(format!("exit-peer-{}", peer.id)),
@@ -813,4 +819,24 @@ fn keycap(palette: &ThemePalette, keys: &str) -> AnyElement {
                 .child(ui::code(palette, keys.to_string())),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_peer_label_escapes_tailnet_strings() {
+        let peer = v1::TailnetPeer {
+            hostname: "box".into(),
+            os: "lin\u{202E}ux\u{a0}".into(),
+            online: true,
+            ..v1::TailnetPeer::default()
+        };
+        let label = exit_peer_label(&peer, false);
+        assert!(label.contains("lin⟨U+202E⟩ux"), "{label}");
+        assert!(!label.contains('\u{202E}'), "{label}");
+        let no_os = v1::TailnetPeer::default();
+        assert!(exit_peer_label(&no_os, true).contains("· ? ·"));
+    }
 }

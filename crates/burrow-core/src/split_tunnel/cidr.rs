@@ -16,6 +16,9 @@ pub const MIN_EXCLUDE_PREFIX_V4: u8 = 8;
 /// Shortest IPv6 prefix an exclusion may use (`/16`).
 pub const MIN_EXCLUDE_PREFIX_V6: u8 = 16;
 
+const MULLVAD_IN_TUNNEL_V4: &str = "10.64.0.0/10";
+const MULLVAD_IN_TUNNEL_V6: &str = "fc00:bbbb:bbbb:bb01::/64";
+
 /// Ranges an *exclusion* may never overlap, with the reason.
 ///
 /// * Tailnet ranges are routed by Burrow itself per mode.
@@ -31,7 +34,7 @@ pub const RESERVED_FOR_EXCLUSION: &[(&str, &str)] = &[
     ("224.0.0.0/4", "multicast (use the LAN setting)"),
     ("255.255.255.255/32", "broadcast"),
     ("100.64.0.0/10", "tailnet (CGNAT) range managed by Burrow"),
-    ("10.64.0.0/10", "VPN in-tunnel gateway/DNS range"),
+    (MULLVAD_IN_TUNNEL_V4, "VPN in-tunnel gateway/DNS range"),
     ("::/128", "unspecified"),
     ("::1/128", "loopback"),
     (
@@ -41,7 +44,7 @@ pub const RESERVED_FOR_EXCLUSION: &[(&str, &str)] = &[
     ("fe80::/10", "link-local (use the LAN setting)"),
     ("ff00::/8", "multicast (use the LAN setting)"),
     ("fd7a:115c:a1e0::/48", "tailnet ULA range managed by Burrow"),
-    ("fc00:bbbb:bbbb:bb01::/64", "VPN in-tunnel IPv6 range"),
+    (MULLVAD_IN_TUNNEL_V6, "VPN in-tunnel IPv6 range"),
 ];
 
 /// Tailnet address ranges (used by the path inspector).
@@ -161,6 +164,13 @@ pub fn is_tailnet_addr(addr: &IpAddr) -> bool {
     TAILNET_RANGES.iter().any(|r| reserved(r).contains(addr))
 }
 
+/// Whether `addr` is a Mullvad in-tunnel gateway or DNS resolver.
+pub fn is_mullvad_in_tunnel_addr(addr: &IpAddr) -> bool {
+    [MULLVAD_IN_TUNNEL_V4, MULLVAD_IN_TUNNEL_V6]
+        .iter()
+        .any(|r| reserved(r).contains(addr))
+}
+
 impl fmt::Display for CidrSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -196,6 +206,17 @@ mod tests {
         for r in TAILNET_RANGES {
             assert!(IpNet::from_str(r).is_ok(), "{r}");
         }
+    }
+
+    #[test]
+    fn mullvad_in_tunnel_addresses_are_recognized() {
+        assert!(is_mullvad_in_tunnel_addr(&"10.64.0.1".parse().unwrap()));
+        assert!(is_mullvad_in_tunnel_addr(
+            &"fc00:bbbb:bbbb:bb01::1".parse().unwrap()
+        ));
+        assert!(!is_mullvad_in_tunnel_addr(
+            &"10.63.255.255".parse().unwrap()
+        ));
     }
 
     #[test]

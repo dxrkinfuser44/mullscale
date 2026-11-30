@@ -7,8 +7,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # System libraries the desktop UI links against.
+  LINUX_BUILD_DEPS: >-
+    pkg-config libdbus-1-dev libfontconfig-dev libfreetype-dev libwayland-dev
+    libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 jobs:
   fmt:
@@ -16,12 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          components: rustfmt
+          persist-credentials: false
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -35,15 +42,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          components: clippy
+          persist-credentials: false
+          # burrow-service compiles the daemon's proto from the submodule.
+          submodules: true
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          pin="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          rustc --version | grep -F "rustc $pin "
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -57,13 +79,46 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+  msrv:
+    # burrow-ui is left out: some of its locked dependencies declare a newer
+    # rust-version than the workspace does.
+    name: Minimum supported Rust (non-UI crates)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.88.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install the minimum toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Check
+        run: >-
+          cargo check --locked -p burrow-proto -p burrow-core -p burrow-service
+          -p burrow-cli -p burrow-winsys

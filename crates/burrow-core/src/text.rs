@@ -25,9 +25,72 @@ pub(crate) fn is_invisible_or_control(c: char) -> bool {
         )
 }
 
+/// Characters that render like a space or like nothing at all, other than the
+/// ASCII space. Made visible when displayed, but **not** rejected: real
+/// SSIDs may contain them and rejecting would change matching.
+fn is_blank_lookalike(c: char) -> bool {
+    (c.is_whitespace() && c != ' ') || matches!(c, '\u{2800}' | '\u{FFFC}')
+}
+
+fn escape_with(input: &str, keep: fn(char) -> bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if !keep(c) && (is_invisible_or_control(c) || is_blank_lookalike(c)) {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "⟨U+{:04X}⟩", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Makes control, bidi, invisible and blank look-alike characters visible as
+/// `⟨U+XXXX⟩` in a block of text bound for a terminal. Newlines and tabs are
+/// kept: use [`escape_terminal_field`] for values from untrusted sources.
+pub fn escape_terminal(input: &str) -> String {
+    escape_with(input, |c| matches!(c, '\n' | '\t'))
+}
+
+/// [`escape_terminal`] for one value that must stay on its line: newlines and
+/// tabs are escaped too.
+pub fn escape_terminal_field(input: &str) -> String {
+    escape_with(input, |_| false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_for_terminals() {
+        for (input, block, field) in [
+            ("se-got Café ☕", "se-got Café ☕", "se-got Café ☕"),
+            ("a\u{1b}[2Jb", "a⟨U+001B⟩[2Jb", "a⟨U+001B⟩[2Jb"),
+            ("a\rb\u{7}", "a⟨U+000D⟩b⟨U+0007⟩", "a⟨U+000D⟩b⟨U+0007⟩"),
+            ("a\n\tb", "a\n\tb", "a⟨U+000A⟩⟨U+0009⟩b"),
+            ("\u{9b}31m", "⟨U+009B⟩31m", "⟨U+009B⟩31m"),
+            (
+                "x\u{202E}y\u{200B}",
+                "x⟨U+202E⟩y⟨U+200B⟩",
+                "x⟨U+202E⟩y⟨U+200B⟩",
+            ),
+            (
+                "a\u{a0}b\u{3000}\u{2800}\u{FFFC}",
+                "a⟨U+00A0⟩b⟨U+3000⟩⟨U+2800⟩⟨U+FFFC⟩",
+                "a⟨U+00A0⟩b⟨U+3000⟩⟨U+2800⟩⟨U+FFFC⟩",
+            ),
+            (
+                "\u{2000}\u{200A}\u{202F}\u{205F}",
+                "⟨U+2000⟩⟨U+200A⟩⟨U+202F⟩⟨U+205F⟩",
+                "⟨U+2000⟩⟨U+200A⟩⟨U+202F⟩⟨U+205F⟩",
+            ),
+        ] {
+            assert_eq!(escape_terminal(input), block, "{input:?}");
+            assert_eq!(escape_terminal_field(input), field, "{input:?}");
+        }
+    }
 
     #[test]
     fn classifies() {

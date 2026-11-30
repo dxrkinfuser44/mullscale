@@ -44,7 +44,30 @@ fn finish_pipeline(o: &mut Orchestrator) {
     let a = h(o, Event::PolicyVerified { generation: g });
     assert_eq!(a, vec![Action::StartTailscaled { generation: g }]);
     assert!(o.tailscaled_permitted());
+    // Two-phase apply: permits only after tailscaled created its interface,
+    // and Active only after they are verified.
+    let a = h(o, Event::TailscaledStarted { generation: g });
+    assert_eq!(
+        a,
+        vec![Action::ApplyPermits {
+            generation: g,
+            mode
+        }]
+    );
+    assert_eq!(o.phase(), Phase::StartingTailscaled);
+    assert!(h(o, Event::PermitsVerified { generation: g }).is_empty());
     assert!(h(o, Event::TailscaledStarted { generation: g }).is_empty());
+    assert_eq!(o.phase(), Phase::StartingTailscaled);
+    let a = h(o, Event::PermitsApplied { generation: g });
+    assert_eq!(
+        a,
+        vec![Action::VerifyPermits {
+            generation: g,
+            mode
+        }]
+    );
+    assert_eq!(o.phase(), Phase::StartingTailscaled);
+    assert!(h(o, Event::PermitsVerified { generation: g }).is_empty());
     assert_eq!(o.phase(), Phase::Active);
 }
 
@@ -268,7 +291,14 @@ fn tunnel_loss_stops_tailscaled_and_recovers_every_mode() {
     for m in RoutingMode::ALL {
         let mut o = drive_to_active(m);
         let a = h(&mut o, Event::TunnelDown);
-        assert_eq!(a, vec![Action::StopTailscaled, Action::HoldMullvadBlocked]);
+        assert_eq!(
+            a,
+            vec![
+                Action::StopTailscaled,
+                Action::GuardMeshPolicy,
+                Action::HoldMullvadBlocked
+            ]
+        );
         assert_eq!(o.phase(), Phase::ConnectingTunnel);
         h(&mut o, Event::TunnelUp);
         finish_pipeline(&mut o);
@@ -467,6 +497,8 @@ enum Fuzz {
     Verified(u8),
     VerifyFailed(u8),
     TsStarted(u8),
+    PermitsApplied(u8),
+    PermitsVerified(u8),
     TsStartFailed(u8),
     TsExited,
     TsObserved,
@@ -502,6 +534,8 @@ fn fuzz_strategy() -> impl Strategy<Value = Fuzz> {
         2 => off.clone().prop_map(Fuzz::Verified),
         1 => off.clone().prop_map(Fuzz::VerifyFailed),
         2 => off.clone().prop_map(Fuzz::TsStarted),
+        2 => off.clone().prop_map(Fuzz::PermitsApplied),
+        2 => off.clone().prop_map(Fuzz::PermitsVerified),
         1 => off.clone().prop_map(Fuzz::TsStartFailed),
         1 => Just(Fuzz::TsExited),
         1 => Just(Fuzz::TsObserved),
@@ -526,6 +560,9 @@ struct Sim {
     safe: Option<Generation>,
     /// Monitor: progress of the current chain (generation, stage).
     chain: Option<(Generation, u8)>,
+    /// Monitor: progress of the permit phase (generation, stage; 3 = permits
+    /// applied and verified).
+    permits: Option<(Generation, u8)>,
     /// Monitor: tunnel observed up (daemon up, no TunnelDown since).
     tunnel_observed_up: bool,
     daemon_observed_up: bool,
@@ -541,6 +578,7 @@ impl Sim {
             last_retry_attempt: 0,
             safe: None,
             chain: None,
+            permits: None,
             tunnel_observed_up: false,
             daemon_observed_up: false,
         };
@@ -552,6 +590,7 @@ impl Sim {
     fn invalidate(&mut self) {
         self.safe = None;
         self.chain = None;
+        self.permits = None;
     }
 
     fn to_event(&self, f: &Fuzz) -> Option<Event> {
@@ -571,7 +610,14 @@ impl Sim {
                 Action::ScheduleRetry { attempt, .. } => {
                     Event::RetryTimerFired { attempt: *attempt }
                 }
-                Action::HoldMullvadBlocked
+                Action::ApplyPermits { generation, .. } => Event::PermitsApplied {
+                    generation: *generation,
+                },
+                Action::VerifyPermits { generation, .. } => Event::PermitsVerified {
+                    generation: *generation,
+                },
+                Action::GuardMeshPolicy
+                | Action::HoldMullvadBlocked
                 | Action::DisconnectMullvad
                 | Action::ClearMeshPolicy
                 | Action::StopTailscaled
@@ -602,6 +648,8 @@ impl Sim {
             Fuzz::Verified(o) => Event::PolicyVerified { generation: g(o) },
             Fuzz::VerifyFailed(o) => Event::PolicyVerifyFailed { generation: g(o) },
             Fuzz::TsStarted(o) => Event::TailscaledStarted { generation: g(o) },
+            Fuzz::PermitsApplied(o) => Event::PermitsApplied { generation: g(o) },
+            Fuzz::PermitsVerified(o) => Event::PermitsVerified { generation: g(o) },
             Fuzz::TsStartFailed(o) => Event::TailscaledStartFailed { generation: g(o) },
             Fuzz::TsExited => Event::TailscaledExited,
             Fuzz::TsObserved => Event::TailscaledObservedRunning,
@@ -645,6 +693,16 @@ impl Sim {
             Event::PolicyVerified { generation } => {
                 if self.chain == Some((*generation, 2)) {
                     self.safe = Some(*generation);
+                }
+            }
+            Event::PermitsApplied { generation } => {
+                if self.permits == Some((*generation, 0)) {
+                    self.permits = Some((*generation, 1));
+                }
+            }
+            Event::PermitsVerified { generation } => {
+                if self.permits == Some((*generation, 2)) {
+                    self.permits = Some((*generation, 3));
                 }
             }
             Event::TailscaledStartFailed { generation } => {
@@ -731,6 +789,28 @@ impl Sim {
                         .retain(|p| !matches!(p, Action::ApplyPolicy { .. }));
                     self.pending.push_back(a.clone());
                 }
+                Action::ApplyPermits { generation, .. } => {
+                    assert_eq!(
+                        self.safe,
+                        Some(*generation),
+                        "permits without verified guard; event {event:?}"
+                    );
+                    assert!(self.tailscaled_running, "permits without tailscaled");
+                    self.permits = Some((*generation, 0));
+                    self.pending.clear();
+                    self.pending.push_back(a.clone());
+                }
+                Action::VerifyPermits { generation, .. } => {
+                    assert_eq!(
+                        self.permits,
+                        Some((*generation, 1)),
+                        "permits verified before apply confirmed"
+                    );
+                    self.permits = Some((*generation, 2));
+                    self.pending.clear();
+                    self.pending.push_back(a.clone());
+                }
+                Action::GuardMeshPolicy => self.permits = None,
                 Action::ConnectMullvad | Action::ReconnectMullvad => {
                     assert!(self.o.snapshot().want_connected);
                     if matches!(a, Action::ReconnectMullvad) {
@@ -868,6 +948,11 @@ impl Sim {
         }
         if s.phase == Phase::Active && s.mode.runs_tailscaled() {
             assert!(s.tailscaled_permitted);
+            assert_eq!(
+                self.permits,
+                Some((s.generation, 3)),
+                "Active without verified permits after {e:?}"
+            );
         }
         if matches!(
             s.protection,

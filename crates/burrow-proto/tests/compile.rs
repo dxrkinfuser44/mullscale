@@ -176,6 +176,51 @@ impl v1::burrow_server::Burrow for Uninhabited {
     ) -> Rpc<v1::DiagnosticsBundle> {
         match *self {}
     }
+    async fn login_account(&self, _: Request<v1::LoginAccountRequest>) -> Rpc<v1::AccountStatus> {
+        match *self {}
+    }
+    async fn logout_account(
+        &self,
+        _: Request<v1::LogoutAccountRequest>,
+    ) -> Rpc<v1::LogoutAccountResponse> {
+        match *self {}
+    }
+    async fn get_account_status(
+        &self,
+        _: Request<v1::GetAccountStatusRequest>,
+    ) -> Rpc<v1::AccountStatus> {
+        match *self {}
+    }
+    async fn get_device_share_status(
+        &self,
+        _: Request<v1::GetDeviceShareStatusRequest>,
+    ) -> Rpc<v1::DeviceShareStatus> {
+        match *self {}
+    }
+    async fn export_device_share(
+        &self,
+        _: Request<v1::ExportDeviceShareRequest>,
+    ) -> Rpc<v1::ExportDeviceShareResponse> {
+        match *self {}
+    }
+    async fn import_device_share(
+        &self,
+        _: Request<v1::ImportDeviceShareRequest>,
+    ) -> Rpc<v1::DeviceShareStatus> {
+        match *self {}
+    }
+    async fn takeover_device_share(
+        &self,
+        _: Request<v1::TakeoverDeviceShareRequest>,
+    ) -> Rpc<v1::DeviceShareStatus> {
+        match *self {}
+    }
+    async fn leave_device_share(
+        &self,
+        _: Request<v1::LeaveDeviceShareRequest>,
+    ) -> Rpc<v1::LeaveDeviceShareResponse> {
+        match *self {}
+    }
 }
 
 #[test]

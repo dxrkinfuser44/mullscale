@@ -27,9 +27,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, AppContext, AvailableSpace, Bounds, Context, Entity, Hsla, IntoElement,
-    ParentElement, Pixels, Render, Rgba, StyleRefinement, Styled, Window, canvas, div, fill, point,
-    px, size,
+    AnyElement, AnyView, AppContext, AvailableSpace, Bounds, Context, Entity, Hsla,
+    InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
+    Rgba, ScrollWheelEvent, StyleRefinement, Styled, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::dither_bg::{self, DITHER_SCALE, DitherBackground};
@@ -101,10 +101,33 @@ impl Render for AppShell {
             .relative()
             .size_full()
             .bg(Hsla::from(palette.bg_canvas))
+            // Input restarts the ambient animation that pauses when idle.
+            .capture_key_down(|_, window, _| wake(window))
+            .child(input_watcher())
             .child(self.backdrop.clone())
             .child(AnyView::from(self.app.clone()).cached(StyleRefinement::default().size_full()))
             .child(self.overlay.clone())
     }
+}
+
+fn wake(window: &mut Window) {
+    if crate::anim_clock::note_input() {
+        window.refresh();
+    }
+}
+
+/// Window-wide mouse listeners (hit testing would miss occluded areas).
+fn input_watcher() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, (), window: &mut Window, _| {
+            window.on_mouse_event(|_: &MouseMoveEvent, _, window, _| wake(window));
+            window.on_mouse_event(|_: &MouseDownEvent, _, window, _| wake(window));
+            window.on_mouse_event(|_: &ScrollWheelEvent, _, window, _| wake(window));
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,7 +166,7 @@ impl Render for Backdrop {
                 p.theme,
                 p.opacity,
                 p.interactive,
-                window.is_window_active(),
+                window.is_window_active() && !crate::anim_clock::is_idle(),
             );
             if let Some(delay) = f.next_in
                 && !self.tick_scheduled
@@ -213,8 +236,9 @@ impl Render for Backdrop {
 /// pulses at [`onboarding_traces::PULSE_FPS`]. Only this entity is notified,
 /// so a tick re-renders the cheap shell and overlay, never the cached main
 /// view. Nothing is scheduled while the window is inactive (activation
-/// refreshes the window, which restarts the timer) or minimised (GPUI stops
-/// drawing, so no render re-arms it).
+/// refreshes the window, which restarts the timer), after
+/// [`crate::anim_clock::IDLE_PAUSE_SECS`] without input, or while minimised
+/// (GPUI stops drawing, so no render re-arms it).
 #[derive(Debug)]
 pub struct AnimOverlay {
     metal: MetalContext,
@@ -231,14 +255,14 @@ impl Render for AnimOverlay {
         canvas(
             move |_, window, cx| {
                 let registry = metal.registry.borrow();
-                let active = window.is_window_active();
+                let active = window.is_window_active() && !crate::anim_clock::is_idle();
                 let mut next: Option<Duration> = None;
                 let mut want = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
                 let mut items: Vec<(gpui::ContentMask<Pixels>, AnyElement)> = Vec::new();
 
                 if let Some(stage) = registry.stage() {
                     let fps = onboarding_traces::PULSE_FPS;
-                    // Phase of the current 30 fps grid point, so frames step evenly.
+                    // Phase of the current pulse grid point, so frames step evenly.
                     let t = crate::anim_clock::frame_index(fps) as f64 / fps;
                     let phase = ((t / period).fract()) as f32;
                     let el = onboarding_traces::stage_element(stage.bounds, phase, !active);

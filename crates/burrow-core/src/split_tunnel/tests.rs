@@ -362,6 +362,61 @@ fn protected_components_ignore_rules() {
 }
 
 #[test]
+fn configured_tailscaled_path_keeps_mode_specific_underlay_policy() {
+    let custom = ExecutablePath::parse("/opt/burrow/mesh-worker", PathFlavor::Unix).unwrap();
+    let protected = prot().with_tailscaled_path(custom.clone());
+    let (set, _) = RuleSet::new(Vec::new()).unwrap();
+
+    assert!(protected.is_protected(&custom));
+    assert!(protected.is_tailscaled(&custom));
+    assert_eq!(
+        set.evaluate(
+            &Flow {
+                executable: Some(custom),
+                destination: "198.51.100.9".parse().unwrap(),
+            },
+            &active(B),
+            &protected
+        )
+        .egress,
+        Egress::Direct
+    );
+}
+
+#[test]
+fn serialized_data_cannot_register_a_tailscaled_path() {
+    let custom = ExecutablePath::parse("/opt/burrow/mesh-worker", PathFlavor::Unix).unwrap();
+    let protected: ProtectedComponents = serde_json::from_value(serde_json::json!({
+        "names": [],
+        "paths": [],
+        "tailscaled_paths": [{
+            "path": "/opt/burrow/mesh-worker",
+            "flavor": "Unix"
+        }]
+    }))
+    .unwrap();
+
+    assert!(!protected.is_tailscaled(&custom));
+}
+
+#[test]
+fn executable_exclusions_cannot_bypass_vpn_gateway_or_dns() {
+    let (set, _) = RuleSet::new(vec![ex(Some("/usr/bin/game"), None)]).unwrap();
+    for mode in [A, D] {
+        for destination in ["10.64.0.1", "fc00:bbbb:bbbb:bb01::1"] {
+            let decision = set.evaluate(
+                &flow(Some("/usr/bin/game"), destination),
+                &active(mode),
+                &prot(),
+            );
+            assert_eq!(decision.egress, Egress::MullvadTunnel);
+            assert_eq!(decision.matched_rule, None);
+            assert!(decision.explanation[0].contains("in-tunnel"));
+        }
+    }
+}
+
+#[test]
 fn rule_set_edits() {
     let (set, _) = RuleSet::new(vec![ex(None, Some("198.51.100.0/24"))]).unwrap();
     let r = inc(None, Some("198.51.100.0/24"));

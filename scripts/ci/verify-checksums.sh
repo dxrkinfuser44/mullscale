@@ -68,7 +68,7 @@ if [[ ! -d "$STAGING_DIR" ]]; then
   exit 1
 fi
 
-python3 - "$MANIFEST" "$TARGET" "$STAGING_DIR" <<'PY'
+python3 - "$MANIFEST" "$TARGET" "$STAGING_DIR" "${REPO_ROOT}/docs/upstream/PINNED_REV" <<'PY'
 import hashlib
 import pathlib
 import re
@@ -88,6 +88,19 @@ if not artifacts:
 
 hex_re = re.compile(r"^[0-9a-f]{64}$")
 failed = False
+
+# The daemon version in the manifest must not drift from the pinned source.
+pinned = re.search(
+    r"^tag=(\S+)\s*$", pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"), re.MULTILINE
+)
+declared = data.get("upstream", {}).get("mullvad_daemon", {}).get("version")
+if pinned is None or declared != pinned.group(1):
+    print(
+        f"ERROR: upstream.mullvad_daemon.version {declared!r} does not match "
+        f"tag= in {sys.argv[4]}",
+        file=sys.stderr,
+    )
+    failed = True
 
 for entry in artifacts:
     name = entry["name"]

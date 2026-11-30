@@ -235,9 +235,16 @@ impl Config {
         Ok(Invocation::Run(Box::new(cfg)))
     }
 
+    /// Private (0700) directory of the tailscaled socket. tailscaled makes the
+    /// socket itself world-accessible, so the directory is what keeps other
+    /// local users away from the LocalAPI.
+    pub fn tailscaled_socket_dir(&self) -> PathBuf {
+        self.run_dir.join("tailscaled")
+    }
+
     /// tailscaled LocalAPI socket (dedicated; never the system one).
     pub fn tailscaled_socket(&self) -> PathBuf {
-        self.run_dir.join("tailscaled.sock")
+        self.tailscaled_socket_dir().join("tailscaled.sock")
     }
 
     /// tailscaled state directory.
@@ -366,6 +373,14 @@ mod tests {
         assert!(parse(&["--group", "-rf"], &[]).is_err());
         assert!(parse(&["--tailnet-interface", "a/b"], &[]).is_err());
         assert!(parse(&["--tailnet-interface", "waytoolonginterface"], &[]).is_err());
+    }
+
+    #[test]
+    fn tailscaled_socket_has_its_own_directory() {
+        let c = cfg(&["--run-dir", "/tmp/t/run"], &[]);
+        let dir = PathBuf::from("/tmp/t/run").join("tailscaled");
+        assert_eq!(c.tailscaled_socket_dir(), dir);
+        assert_eq!(c.tailscaled_socket().parent(), Some(dir.as_path()));
     }
 
     #[test]

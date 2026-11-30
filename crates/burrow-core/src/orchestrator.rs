@@ -12,9 +12,19 @@
 //! For every mode, the pipeline is strictly
 //!
 //! 1. Mullvad tunnel connected, with block-when-disconnected;
-//! 2. [`Action::ApplyPolicy`] → [`Event::PolicyApplied`];
+//! 2. [`Action::ApplyPolicy`] (guard and routing, **no permits**: the mesh
+//!    interface does not exist yet) → [`Event::PolicyApplied`];
 //! 3. [`Action::VerifyPolicy`] → [`Event::PolicyVerified`];
-//! 4. [`Action::StartTailscaled`] → [`Event::TailscaledStarted`] → `Active`.
+//! 4. [`Action::StartTailscaled`] → [`Event::TailscaledStarted`];
+//! 5. [`Action::ApplyPermits`] (permits for the interface tailscaled created)
+//!    → [`Event::PermitsApplied`];
+//! 6. [`Action::VerifyPermits`] → [`Event::PermitsVerified`] → `Active`.
+//!
+//! Steps 4 to 6 are all reported as [`Phase::StartingTailscaled`].
+//!
+//! Whenever tailscaled is stopped while a connection is still wanted,
+//! [`Action::GuardMeshPolicy`] withdraws the permits so they never outlive the
+//! interface they were issued for.
 //!
 //! Every step is tagged with a [`Generation`]. Any invalidating event (tunnel
 //! loss, daemon loss, health failure, network change, policy input change,
@@ -183,8 +193,20 @@ pub enum Event {
         /// Generation of the action.
         generation: Generation,
     },
-    /// [`Action::VerifyPolicy`] failed, or a later re-verification failed.
+    /// [`Action::VerifyPolicy`] or [`Action::VerifyPermits`] failed, or a
+    /// later re-verification failed.
     PolicyVerifyFailed {
+        /// Generation of the action.
+        generation: Generation,
+    },
+    /// [`Action::ApplyPermits`] succeeded. Failure is reported as
+    /// [`Event::PolicyApplyFailed`].
+    PermitsApplied {
+        /// Generation of the action.
+        generation: Generation,
+    },
+    /// [`Action::VerifyPermits`] succeeded.
+    PermitsVerified {
         /// Generation of the action.
         generation: Generation,
     },
@@ -236,9 +258,9 @@ pub enum Action {
     /// Disconnect the Mullvad tunnel. Only emitted for user disconnects and
     /// when the user disconnects.
     DisconnectMullvad,
-    /// Compile and apply the complete policy snapshot for `mode`: mesh
-    /// permits (`SetMeshIntegration`), tailnet routing, firewall rules and
-    /// split-tunnel rules.
+    /// Compile and apply the policy snapshot for `mode` **without mesh
+    /// permits** (`SetMeshIntegration`): tailnet guard, tailnet routing,
+    /// firewall rules and split-tunnel rules.
     ApplyPolicy {
         /// Pipeline generation.
         generation: Generation,
@@ -252,6 +274,24 @@ pub enum Action {
         /// Mode to verify.
         mode: RoutingMode,
     },
+    /// Add the permits `mode` needs for the interface the just-started
+    /// tailscaled created.
+    ApplyPermits {
+        /// Pipeline generation.
+        generation: Generation,
+        /// Mode to apply.
+        mode: RoutingMode,
+    },
+    /// Verify the policy including the permits.
+    VerifyPermits {
+        /// Pipeline generation.
+        generation: Generation,
+        /// Mode to verify.
+        mode: RoutingMode,
+    },
+    /// Replace the mesh policy with the guard and routing only: withdraws all
+    /// permits and keeps blocking the tailnet ranges.
+    GuardMeshPolicy,
     /// Remove all mesh permits (strictly narrows what is allowed).
     ClearMeshPolicy,
     /// Start (or adopt) tailscaled.
@@ -383,6 +423,17 @@ pub struct Snapshot {
     pub weaker_setting: bool,
 }
 
+/// Progress inside [`Phase::StartingTailscaled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartStage {
+    /// Waiting for [`Event::TailscaledStarted`].
+    Daemon,
+    /// Waiting for [`Event::PermitsApplied`].
+    ApplyingPermits,
+    /// Waiting for [`Event::PermitsVerified`].
+    VerifyingPermits,
+}
+
 /// The orchestrator state machine. See the module docs.
 #[derive(Debug, Clone)]
 pub struct Orchestrator {
@@ -394,6 +445,7 @@ pub struct Orchestrator {
     generation: Generation,
     /// Generation whose policy has been applied *and* verified.
     verified: Option<Generation>,
+    start_stage: StartStage,
     daemon_up: bool,
     tunnel_up: bool,
     tailscaled_restarts: u32,
@@ -419,6 +471,7 @@ impl Orchestrator {
             phase: Phase::Stopped,
             generation: 0,
             verified: None,
+            start_stage: StartStage::Daemon,
             daemon_up: false,
             tunnel_up: false,
             tailscaled_restarts: 0,
@@ -556,6 +609,12 @@ impl Orchestrator {
             Event::PolicyVerifyFailed { generation } => Outcome::actions(
                 self.on_policy_failure(generation, BlockReason::PolicyVerifyFailed),
             ),
+            Event::PermitsApplied { generation } => {
+                Outcome::actions(self.on_permits_applied(generation))
+            }
+            Event::PermitsVerified { generation } => {
+                Outcome::actions(self.on_permits_verified(generation))
+            }
             Event::TailscaledStarted { generation } => {
                 Outcome::actions(self.on_tailscaled_started(generation))
             }
@@ -586,16 +645,21 @@ impl Orchestrator {
     fn bump(&mut self) {
         self.generation += 1;
         self.verified = None;
+        self.start_stage = StartStage::Daemon;
     }
 
     /// Starts the pipeline from the beginning for the selected mode.
     fn begin(&mut self) -> Vec<Action> {
         self.bump();
-        let mut actions = vec![Action::StopTailscaled, Action::HoldMullvadBlocked];
+        let mut actions = vec![Action::StopTailscaled];
         if !self.daemon_up {
+            actions.push(Action::HoldMullvadBlocked);
             self.phase = Phase::Blocked(BlockReason::MullvadDaemonUnavailable);
             return actions;
         }
+        // Withdraw stale permits before the daemon (re)connects with them.
+        actions.push(Action::GuardMeshPolicy);
+        actions.push(Action::HoldMullvadBlocked);
         if self.tunnel_up {
             actions.extend(self.start_apply());
         } else {
@@ -622,7 +686,7 @@ impl Orchestrator {
     /// verified policy stale, without treating it as a failure.
     fn reapply(&mut self) -> Vec<Action> {
         self.bump();
-        let mut actions = vec![Action::StopTailscaled];
+        let mut actions = vec![Action::StopTailscaled, Action::GuardMeshPolicy];
         if !self.tunnel_up {
             self.phase = Phase::ConnectingTunnel;
             actions.push(Action::HoldMullvadBlocked);
@@ -642,6 +706,9 @@ impl Orchestrator {
         self.phase = Phase::Blocked(reason);
         if !actions.contains(&Action::StopTailscaled) {
             actions.push(Action::StopTailscaled);
+        }
+        if self.daemon_up {
+            actions.push(Action::GuardMeshPolicy);
         }
         actions.push(Action::HoldMullvadBlocked);
         if reason.retryable() {
@@ -780,6 +847,7 @@ impl Orchestrator {
             self.tunnel_up = false;
             self.phase = Phase::ConnectingTunnel;
             actions.push(Action::StopTailscaled);
+            actions.push(Action::GuardMeshPolicy);
             actions.push(Action::ReconnectMullvad);
         } else {
             actions.extend(self.begin());
@@ -844,7 +912,11 @@ impl Orchestrator {
             | Phase::Active => {
                 self.bump();
                 self.phase = Phase::ConnectingTunnel;
-                vec![Action::StopTailscaled, Action::HoldMullvadBlocked]
+                vec![
+                    Action::StopTailscaled,
+                    Action::GuardMeshPolicy,
+                    Action::HoldMullvadBlocked,
+                ]
             }
             Phase::ConnectingTunnel | Phase::Stopped | Phase::Blocked(_) => Vec::new(),
         }
@@ -900,9 +972,14 @@ impl Orchestrator {
             && self.phase == Phase::StartingTailscaled
             && self.tailscaled_permitted()
         {
-            self.phase = Phase::Active;
-            self.retry_attempt = 0;
-            return Vec::new();
+            if self.start_stage != StartStage::Daemon {
+                return Vec::new(); // duplicate report
+            }
+            self.start_stage = StartStage::ApplyingPermits;
+            return vec![Action::ApplyPermits {
+                generation,
+                mode: self.mode,
+            }];
         }
         if self.tailscaled_permitted() && self.phase == Phase::Active {
             // Duplicate report while legitimately running.
@@ -910,6 +987,34 @@ impl Orchestrator {
         }
         // Started for a stale generation or in a phase that forbids it.
         vec![Action::StopTailscaled]
+    }
+
+    fn on_permits_applied(&mut self, generation: Generation) -> Vec<Action> {
+        if generation != self.generation
+            || self.phase != Phase::StartingTailscaled
+            || self.start_stage != StartStage::ApplyingPermits
+            || !self.tailscaled_permitted()
+        {
+            return Vec::new();
+        }
+        self.start_stage = StartStage::VerifyingPermits;
+        vec![Action::VerifyPermits {
+            generation,
+            mode: self.mode,
+        }]
+    }
+
+    fn on_permits_verified(&mut self, generation: Generation) -> Vec<Action> {
+        if generation != self.generation
+            || self.phase != Phase::StartingTailscaled
+            || self.start_stage != StartStage::VerifyingPermits
+            || !self.tailscaled_permitted()
+        {
+            return Vec::new();
+        }
+        self.phase = Phase::Active;
+        self.retry_attempt = 0;
+        Vec::new()
     }
 
     fn on_tailscaled_start_failed(&mut self, generation: Generation) -> Vec<Action> {

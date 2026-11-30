@@ -9,6 +9,11 @@ use std::process::ExitCode;
 use burrow_service::config::{Config, Invocation, USAGE};
 
 fn main() -> ExitCode {
+    // Read-only harness detection: no runtime, no logging, no config.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "detect") {
+        let rest: Vec<_> = std::env::args_os().skip(2).collect();
+        return ExitCode::from(burrow_service::detect::run_cli(&rest));
+    }
     #[cfg(windows)]
     if let Some(code) = windows_subcommand() {
         return code;
@@ -35,6 +40,12 @@ fn main() -> ExitCode {
     run(*cfg)
 }
 
+/// The service is mostly idle (a single driver task plus local IPC); the
+/// default of one worker per core only adds idle threads and wakeups. Two
+/// keeps IPC serving independent of a busy driver step.
+#[cfg(any(target_os = "linux", windows))]
+const SERVICE_WORKER_THREADS: usize = 2;
+
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = std::env::var("BURROW_LOG")
@@ -52,6 +63,7 @@ fn init_logging() {
 #[cfg(target_os = "linux")]
 fn run(cfg: Config) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(SERVICE_WORKER_THREADS)
         .enable_all()
         .thread_name("burrow-service")
         .build()
@@ -75,7 +87,7 @@ fn run(cfg: Config) -> ExitCode {
 /// (the latter is what the SCM launches).
 #[cfg(windows)]
 fn windows_subcommand() -> Option<ExitCode> {
-    use burrow_service::winsvc;
+    use burrow_service::{runtime_windows, winsvc};
     let mut args = std::env::args_os().skip(1);
     let first = args.next()?;
     let rest: Vec<std::ffi::OsString> = args.collect();
@@ -89,12 +101,13 @@ fn windows_subcommand() -> Option<ExitCode> {
     match first.to_str()? {
         "install" => {
             // Validate the options now so a bad install never registers.
-            if let Err(e) = Config::parse(rest.clone(), |_| None) {
-                eprintln!("burrow-service: {e}");
+            if let Err(e) = runtime_windows::parse_options(&rest) {
+                eprintln!("burrow-service: {e}\n{}", runtime_windows::OPTIONS_USAGE);
                 return Some(ExitCode::from(2));
             }
             Some(report(winsvc::install(rest)))
         }
+        "harness" => Some(harness_foreground(&rest)),
         "uninstall" => Some(report(winsvc::uninstall())),
         winsvc::SERVICE_RUN_ARG => {
             init_logging();
@@ -104,21 +117,54 @@ fn windows_subcommand() -> Option<ExitCode> {
     }
 }
 
+/// `harness`: control the installed apps as the current user, no admin.
+#[cfg(windows)]
+fn harness_foreground(args: &[std::ffi::OsString]) -> ExitCode {
+    use burrow_service::runtime_windows;
+    let options = match runtime_windows::parse_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "burrow-service harness: {e}\n{}",
+                runtime_windows::OPTIONS_USAGE
+            );
+            return ExitCode::from(2);
+        }
+    };
+    init_logging();
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(SERVICE_WORKER_THREADS)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| {
+            rt.block_on(runtime_windows::run_user(options))
+                .map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("burrow-service harness: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 #[cfg(windows)]
 fn service_body(stop: tokio::sync::watch::Receiver<bool>) -> u32 {
     // Options were stored at install time after `service-run`.
-    let args = std::env::args_os().skip(2);
-    let cfg = match Config::parse(args, |k| std::env::var_os(k)) {
-        Ok(Invocation::Run(c)) => *c,
-        _ => return 2,
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let Ok(options) = burrow_service::runtime_windows::parse_options(&args) else {
+        return 2;
     };
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(SERVICE_WORKER_THREADS)
         .enable_all()
         .build()
     else {
         return 1;
     };
-    match rt.block_on(burrow_service::runtime_windows::run(cfg, stop)) {
+    match rt.block_on(burrow_service::runtime_windows::run(options, stop)) {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!(error = %e, "burrow-service failed");
@@ -129,7 +175,10 @@ fn service_body(stop: tokio::sync::watch::Receiver<bool>) -> u32 {
 
 #[cfg(windows)]
 fn run(_cfg: Config) -> ExitCode {
-    eprintln!("burrow-service: on Windows, run `burrow-service install` and start it via the SCM");
+    eprintln!(
+        "burrow-service: on Windows, run `burrow-service harness` (no admin), or \
+         `burrow-service install` and start the service"
+    );
     ExitCode::from(1)
 }
 

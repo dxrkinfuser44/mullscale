@@ -1,0 +1,202 @@
+[
+ {
+  "title": "CLI and UI never authenticate the service endpoint; the Windows pipe is currently never created, so any user can squat it",
+  "refuted": false,
+  "file_line": "crates/burrow-cli/src/main.rs:1715,1733; crates/burrow-ui/src/ipc.rs:132-145; crates/burrow-service/src/runtime_windows.rs:104-111",
+  "severity": "medium",
+  "reason": "Confirmed: neither client checks the server's identity. On Windows, run() returns Unsupported and pipe::bind/incoming have no caller, so any local user can own the burrow-service pipe name. That user can receive a tailnet auth key and forge GetState. Lowered from high because Windows is an unfinished port with no working service flow yet. The Linux default /run/burrow path cannot be squatted by unprivileged users. The BURROW_SOCKET/--socket/BURROW_IPC_ENDPOINT variant is weak, since whoever controls the client's environment already controls the client. tokio's default SQOS is SECURITY_IDENTIFICATION, so token impersonation is not a risk. No control-character stripping was found for server messages.",
+  "fix": "Before any RPC on Windows, check that the pipe object's owner SID (GetSecurityInfo on the client handle) is SYSTEM or Administrators, and set that owner explicitly in the server SDDL. Alternatively match GetNamedPipeServerProcessId against the SCM-reported PID of burrow-service. On Unix require peer_cred().uid()==0, with an explicit opt-out for test endpoints only. Fail closed: send nothing and report protection as unknown when the check fails. Strip control characters from server-supplied strings before printing."
+ },
+ {
+  "title": "Windows role is derived from the client PID's process token, not the connection's token; the PID-reuse comment is wrong for duplicated handles",
+  "refuted": false,
+  "file_line": "crates/burrow-winsys/src/win.rs:135-160; crates/burrow-service/src/server/pipe.rs:104-124",
+  "severity": "low",
+  "reason": "The design flaw and the wrong comment are real. GetNamedPipeClientProcessId reports the PID that opened the client end, and a duplicated handle keeps the connection alive after that process exits, so a recycled privileged PID would grant Operator. The instance-cap stall makes the window attacker-controlled. It is latent today (pipe::incoming has no caller) and needs --allow-public-read plus successful PID grinding, so it is low now and about medium once Windows is wired. Not tested dynamically.",
+  "fix": "Use ImpersonateNamedPipeClient, OpenThreadToken, check enabled Administrators or SYSTEM, then RevertToSelf; drop the connection on any error. Impersonation only works after the server has read data from the pipe, so read the first bytes and replay them to tonic, with a read deadline and off the accept loop. Abort the process if RevertToSelf fails. The finding's alternative of re-calling GetNamedPipeClientProcessId does not work, because it returns the same stored PID after reuse."
+ },
+ {
+  "title": "Any permitted peer can exhaust the global connection and subscription limits; no per-peer cap, handshake timeout or idle timeout",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/runtime.rs:225-228; server/listener.rs:20,92-138; server/mod.rs:45,285,317",
+  "severity": "low",
+  "reason": "Confirmed: the 64-connection and 32-subscription limits are global, the permit lasts as long as the connection, and no handshake or idle timeout is configured. Unauthorized peers are dropped and release their permit, so only root, the operator group (trusted) or, with the non-default --allow-public-read, any local user can do this. It denies the control API only; the firewall and protection state are unaffected. Lowered from medium.",
+  "fix": "Add per-uid/SID connection and subscription quotas, enforced for non-Operator peers, and reserve some capacity for Operators. Add a deadline for the first HTTP/2 preface and frames, and set max_concurrent_streams. Any tonic Server::timeout must exceed COMMAND_TIMEOUT (90 s). http2_keepalive_timeout already defaults to 20 s, so setting it alone changes nothing."
+ },
+ {
+  "title": "tailscaled's LocalAPI socket sits in a world-traversable directory and bypasses Burrow's ACL for reads, including the operators-only auth URL",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/runtime.rs:85; tailscale/supervisor.rs:104-123; config.rs:239-241",
+  "severity": "medium",
+  "reason": "The code is confirmed: the run dir is chmodded to 0755 (overriding the unit's RuntimeDirectoryMode=0750) and tailscaled gets only --socket. Upstream tailscaled, as I know it, explicitly chmods its Linux socket to 0666, so umask 077 does not help, and gives non-root, non-operator uids read-only LocalAPI access, including status with AuthURL. No tailscaled binary or source is in the repo, so that upstream behaviour is from knowledge and not verified here.",
+  "fix": "Put the socket in a dedicated subdirectory such as run_dir/ts, created with ensure_private_dir (0700) before every spawn, so tailscaled does not create it 0755. Update Config::tailscaled_socket. Fail the start if the directory cannot be secured. Prefer this over chmodding the socket, which races and must be repeated on each start."
+ },
+ {
+  "title": "Read-class RPCs return data treated as sensitive elsewhere: SSIDs, tailnet peers, executable paths",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/server/mod.rs:512-535,601-609,657-670; server/acl.rs:28",
+  "severity": "low",
+  "reason": "Confirmed: all three RPCs are RpcClass::Read and return SSIDs, peer inventory and rule paths, while acl.rs describes Read as returning no sensitive data. It is only exposed to untrusted users with the opt-in --allow-public-read, which is documented as allowing read-only RPCs.",
+  "fix": "Reclassify ListNetworkProfiles, ListTailnetPeers and ListSplitTunnelRules as Mutate (or a Sensitive class requiring Operator), or redact those fields for Role::ReadOnly. Update the acl.rs comment and add ReadOnly denial tests."
+ },
+ {
+  "title": "Windows pipe accept loop wedges at the instance cap: max_instances(64) equals MAX_CONNECTIONS(64)",
+  "refuted": false,
+  "file_line": "crates/burrow-winsys/src/win.rs:90-92; crates/burrow-service/src/server/pipe.rs:30,90-116",
+  "severity": "low",
+  "reason": "Confirmed by logic: with 63 live connections plus the listening instance, the 64th connect cannot create a replacement instance, so the loop retries every 500 ms and leaves that client unserved until another connection closes. It is latent today because pipe::incoming has no caller.",
+  "fix": "Set max_instances to at least MAX_CONNECTIONS + 1 (for example +2). Do not use 255: tokio's max_instances asserts below 255 and would panic. Keep an instance alive at all times so the name cannot be squatted. Do not drop the last instance just to escape the retry loop."
+ },
+ {
+  "title": "Linux bind chmods the socket's parent directory to 0755 and unconditionally unlinks any existing socket, including a live instance's",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/runtime.rs:85-90; persist.rs:72-97; server/listener.rs:66-77",
+  "severity": "low",
+  "reason": "Confirmed: a custom --socket under a root-owned directory such as /tmp or /run gets that directory chmodded to 0755, and an existing socket is removed without a liveness probe; no single-instance lock exists. It requires root or misconfiguration. Under the shipped unit, PrivateTmp and ProtectStrict limit the chmod case. A second instance is worse than described, because the driver starts before bind and can stop the first instance's tailscaled through the shared pid file.",
+  "fix": "Take an exclusive flock in run_dir before starting the driver or touching any daemon, and exit if it is held. Only chmod a socket parent that the service created; otherwise require it to be root-owned and not group- or world-writable, or refuse to start. Probe with connect before unlinking, and refuse if a server answers."
+ },
+ {
+  "title": "Tailnet peer hostnames are fed into the diagnostics redactor as unanchored case-insensitive substrings, so a peer can corrupt the exported report",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/server/mod.rs:814-819; crates/burrow-core/src/redact.rs:328-336",
+  "severity": "low",
+  "reason": "Confirmed. Every peer hostname and dns_name becomes an unanchored (?i:...) literal with no boundary or minimum length, so a peer named 'fail' or 'a' rewrites the report's own keywords when include_hostnames is false. The impact is limited to how readable the support bundle is; no enforcement is affected. The sub-claim that a huge dns_name makes the regex build fail is refuted: names are bounded to 256 bytes, far below the regex size limit.",
+  "fix": "Keep masking every known name (do not drop short names or peers, which could leak them from check or notice details), but match on token or label boundaries: accept a hit only if the neighbouring characters are not alphanumeric or '-'. Alternatively, mask the dynamic values before they are interpolated so the report's fixed labels such as PASS, FAIL and 'mode:' are never rewritten."
+ },
+ {
+  "title": "CLI human-mode output writes service and tailnet-derived strings to the terminal with no control-character neutralisation",
+  "refuted": false,
+  "file_line": "crates/burrow-cli/src/main.rs:367-369, 1453-1476",
+  "severity": "low",
+  "reason": "The missing control-character filtering is real, but the scenario is narrower than stated. By default (include_hostnames=false) the tailnet name and self hostname are replaced wholesale by [HOST], so raw escapes from them need --include-hostnames, no --output, and a hostile control server the user chose. The 'profiles list' path is refuted: ProfileName and Ssid reject all control characters (profile.rs:96, 192). Relay names come from the VPN daemon's relay list. Daemon-derived detail and notice strings and error messages are still unfiltered.",
+  "fix": "In output_human, the diagnostics human path and the stderr prints, escape char::is_control() (keeping '\\n' and '\\t') and bidi/invisible characters, using a shared helper in burrow-core. Optionally also escape untrusted fields in diagnostics_report. Leave the JSON path unchanged."
+ },
+ {
+  "title": "Auth key is accepted only as a command-line argument",
+  "refuted": false,
+  "file_line": "crates/burrow-cli/src/main.rs:135-136, 1070-1073",
+  "severity": "low",
+  "reason": "Confirmed. The only input is --auth-key, with no env, file or stdin alternative (docs/design/cli.md:25 documents only that form). The key is visible in /proc/<pid>/cmdline for the life of the process (longer with --wait) and stays in shell history. Other users cannot normally read command lines on Windows, so the exposure is mainly multi-user Linux.",
+  "fix": "Add --auth-key-file and/or --auth-key-stdin, optionally env BURROW_AUTH_KEY with hide_env_values, make them mutually exclusive, and deprecate the argv form with a warning. Keep the existing redaction of the secret in errors and Debug output. Update the CLI docs and contract."
+ },
+ {
+  "title": "Peer OS string is rendered unescaped in the exit-node picker",
+  "refuted": false,
+  "file_line": "crates/burrow-ui/src/views/modals.rs:162-169",
+  "severity": "low",
+  "reason": "Confirmed. The hostname is passed through escape_untrusted_text but peer.os is inserted raw, while views/tailnet.rs:637-640 escapes the same field. The service only length-bounds it to 32 bytes (tailscale/mod.rs:293). A tailnet member could put bidi or invisible characters in the exit-node picker label.",
+  "fix": "Use escape_untrusted_text(&peer.os) in modals.rs. Optionally also strip control and invisible characters from os, dns_name and tags in RawPeer::into_peer."
+ },
+ {
+  "title": "escape_untrusted_text and the core invisible-character set miss blank and space look-alikes",
+  "refuted": false,
+  "file_line": "crates/burrow-ui/src/text.rs:28-47; crates/burrow-core/src/text.rs:7-29; crates/burrow-core/src/profile.rs:89-104",
+  "severity": "low",
+  "reason": "Confirmed. U+00A0, U+2000-200A, U+202F, U+205F, U+3000 and U+2800 are in neither set, and Ssid::new rejects only edge whitespace. NBSP in particular renders the same as a space. Impact is limited to visual confusion: SSID matching is exact, so a look-alike does not match the genuine profile.",
+  "fix": "In the UI renderer, show any whitespace other than ASCII space, plus U+2800 and U+FFFC, as <U+XXXX>. Do not reject them in Ssid::new, because real SSIDs may contain them and rejecting would change matching and loading of persisted profiles. Rejecting or warning in profile names and rule labels is fine."
+ },
+ {
+  "title": "UI and CLI trust any server at the well-known named pipe",
+  "refuted": false,
+  "file_line": "crates/burrow-ui/src/ipc.rs:42-55, 132-135; crates/burrow-cli/src/main.rs:1725-1739",
+  "severity": "low",
+  "reason": "Confirmed: neither client checks the server's identity. FILE_FLAG_FIRST_PIPE_INSTANCE only stops the service from sharing a squatted name, and the Windows runtime currently refuses to start, so a local user could hold the name and receive TailnetUp with the auth key. It needs a hostile local user and is latent until Windows is wired. tokio's default SQOS limits the server to identification level. The env-override part is not a meaningful boundary, since anyone who controls the process environment already controls the process.",
+  "fix": "Before sending any RPC, check the pipe's owner SID with GetSecurityInfo on the connected handle (require SYSTEM or Administrators), or use GetNamedPipeServerProcessId and match the SCM service PID. Refuse to connect on any mismatch or error, and show disconnected rather than a protected state. Allow an unverified override endpoint only in debug or test builds."
+ },
+ {
+  "title": "Client and service gRPC size limits are inconsistent for the peers list",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/server/mod.rs:97-101, 512-535",
+  "severity": "low",
+  "reason": "The mismatch is real: the service may encode up to 16 MiB, while neither client raises tonic's 4 MiB decode limit. It is much less reachable than claimed. The LocalAPI body is capped at 8 MiB (localapi.rs:20), so the over-16 MiB service error cannot happen, and ordinary tailnets of a few thousand peers produce well under 4 MiB of protobuf. It essentially needs a hostile control server or very tag-heavy data, and only peer listing is lost.",
+  "fix": "Set max_decoding_message_size on the UI and CLI clients to the service's encode limit (a shared constant of 16 MiB in burrow-proto). Optionally paginate later."
+ },
+ {
+  "title": "Tailnet login URL is validated only by an https:// prefix and onboarding opens it without showing the destination",
+  "refuted": false,
+  "file_line": "crates/burrow-ui/src/views/onboarding.rs:203-217; crates/burrow-ui/src/views/tailnet.rs:218-234; crates/burrow-service/src/tailscale/mod.rs:315",
+  "severity": "low",
+  "reason": "Confirmed: only a prefix filter, and onboarding shows no URL. Exploitation needs a hostile or compromised control server, which could send any plain https URL anyway, so showing the host matters more than the userinfo check. The scheme is already restricted to https.",
+  "fix": "Parse the URL and require https, a non-empty host, no userinfo and no whitespace or control characters; otherwise offer no open or copy button. Show the escaped host next to the button in onboarding. Do not pin to a fixed host, which would break custom control servers and identity-provider flows."
+ },
+ {
+  "title": "Supervised VPN daemon has no stale-instance handling: its socket is unlinked and a second daemon is spawned",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/mullvad/supervisor.rs:78",
+  "severity": "low",
+  "reason": "Confirmed. remove_file(&paths.socket) runs before every spawn and there is no pid file or liveness check. The unlink also defeats the daemon's own guard: assert_unique (mullvad-daemon/src/main.rs:111) connects through the RPC socket path, which is now gone, so a second instance starts. Reach is narrow. Supervision is opt-in (--mullvad-bin) and the packaged unit does not set it. Under the shipped systemd unit the default KillMode=control-group should remove the orphan when the service dies. So it only applies to the netns harness or a non-systemd run after SIGKILL/OOM. The firewall contention between the two daemons is inferred, not tested.",
+  "fix": "Before unlinking, connect to paths.socket. If it accepts, do not unlink or spawn; log an error and retry with backoff, leaving the orchestrator blocked or still talking to the existing daemon. Deleting line 78 also works, because the daemon runs its uniqueness check and calls cleanup_old_rpc_socket itself (main.rs:200). Optionally add a pid file with an exe/cmdline check like stop_stale, and terminate only a provably-ours orphan. Never reset or unblock the firewall while doing so."
+ },
+ {
+  "title": "Windows service reports Running before the body starts and does not accept PRESHUTDOWN, so the fail-closed stop sequence can be cut off at shutdown",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/winsvc.rs:126",
+  "severity": "low",
+  "reason": "Confirmed. Only STOP | SHUTDOWN are accepted, so the Preshutdown arm at line 109 is never delivered, contrary to the module doc. Running is reported (lines 124-128) before BODY runs, and the checkpoint stays 0. The impact is latent today: runtime_windows::run returns Unsupported because the Windows driver is not wired, so there is no stop sequence to cut off. The visible effect now is Running followed by an immediate failure exit. It becomes a real problem once the Windows driver lands.",
+  "fix": "Accept STOP | PRESHUTDOWN, using PRESHUTDOWN instead of SHUTDOWN. In install(), call set_preshutdown_timeout (available in windows-service 0.8.1). Stay in StartPending with increasing checkpoints until the body signals that the pipe is bound and the driver has booted, then report Running. Send periodic StopPending checkpoints during teardown, and make sure the watcher thread cannot report StopPending after Stopped. Stop must still assert lockdown and never unblock."
+ },
+ {
+  "title": "Mode A/B policy needs tailscale0 to exist, but the pipeline applies policy before tailscaled creates it (permanent Block, ifindex-bound rules)",
+  "refuted": false,
+  "file_line": "patches/mullvad/0005-talpid-core-nftables-mesh-guard-and-tailnet-permits-.patch:159-205 (guard and permits), :320 (test_unknown_mesh_interface_fails); crates/burrow-core/src/orchestrator.rs on_policy_verified / reapply",
+  "severity": "high",
+  "reason": "Confirmed by reading the code; not run. ApplyPolicy happens only with the tunnel up, so the daemon is Connected and firewall_plan(true) yields a permit for 'tailscale0' (to_policy_for on Linux, non-empty name). check_not_iface, allow_tunnel_dns_rule and check_iface then resolve the ifindex and fail, and connected_state blocks. StartTailscaled is emitted only after verification, and no repo code pre-creates the TUN. Every reapply stops tailscaled first, so it fails again. This is fail-closed, but Modes A/B cannot reach Active. The exception is a pre-existing tailscale0, for example the stock Tailscale default name, which would be silently bound and permitted. The stale or reused ifindex sub-claim is weak: every tailscaled exit forces a reapply, which drops into the error state with no permits.",
+  "fix": "Two-phase apply. First apply and verify a guard plus routing policy with no interface identity (empty interface_name gives no permits; check that validation accepts it). Then start tailscaled, apply the permit for the created interface, and verify before Active. Alternatively, have the service create and own a persistent TUN before ApplyPolicy. In both cases, refuse a pre-existing interface the service does not own, use a Burrow-specific TUN name, and never skip the guard when the interface is missing. Add a Stopped-to-Active test with no pre-existing interface."
+ },
+ {
+  "title": "Live verification is existence-based; extra, shadowing or foreign rules pass",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/policy.rs:278-345 (check_mesh_rules, range filter at :291), :419-432 (firewall_table check)",
+  "severity": "medium",
+  "reason": "Confirmed. Rules are matched with any(), priorities outside 5200-5203 are ignored, extra rules in range pass, the underlay table is only required to be non-system, and nft is checked for table presence only. Severity is lowered from high. Exploiting it needs another root actor. A shadowing 'lookup main' rule alone does not leak while the daemon's nft rules are intact, because they reject non-tunnel egress (apart from LAN, relay and similar permits). So the scenario's physical-interface leak also needs the ruleset flushed or altered. The daemon's 'enforced' flag is a stored result from the last SetMeshIntegration and does not detect later tampering.",
+  "fix": "Compare the ordered rule list: reject unknown rules ahead of 5200 (allow only the local table at 0) and any extra or duplicate rule in 5200-5203. Require the underlay table to equal the daemon-reported tunnel table. Run nft -j list table inet burrow_vpnd and check base chain hooks, drop policies and the guard rules. Any parse failure or mismatch stays a failed check."
+ },
+ {
+  "title": "Blocked state only stops tailscaled; mesh permits stay and stop failures are swallowed (stale-tailscaled detection breaks after binary upgrade)",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/tailscale/supervisor.rs:123-180; crates/burrow-core/src/orchestrator.rs fail_with (~:640-654); crates/burrow-service/src/driver.rs Action::StopTailscaled",
+  "severity": "low",
+  "reason": "The code is as quoted: stop_current always returns Ok, the PID file is removed unconditionally, the SIGKILL result is unverified, a '(deleted)' exe link fails the equality check, and fail_with does not narrow the mesh policy. The main scenario is largely refuted for the packaged install. The systemd unit uses the default KillMode=control-group, so an orphaned tailscaled is killed when the service stops, crashes or restarts. A child this instance spawned is SIGTERMed then SIGKILLed. The orphan case therefore applies only to non-systemd or manual runs.",
+  "fix": "Have stop verify the process is gone and return Err otherwise, keeping the PID file. Accept the ' (deleted)' exe suffix together with the exact --socket argument and process start time, using a pidfd to avoid PID reuse. On stop failure, apply a guard-only mesh policy with no permits while keeping lockdown. Do not use ClearMeshPolicy: it would remove the guard and fail open."
+ },
+ {
+  "title": "HoldMullvadBlocked / ConnectMullvad ignore a failed lockdown assertion",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/driver.rs:544-556 (assert_lockdown result dropped)",
+  "severity": "low",
+  "reason": "The dropped bool is real, but the impact is much narrower than described. try_report_daemon_up gates on confirmed lockdown. Verification and health checks require block_when_disconnected in the modes that enforce it, so ApplyPolicy cannot reach Active without it. Retryable Blocked states re-run begin(), which re-asserts, so 'not retried' is mostly wrong. The residual case needs lockdown off, the daemon disconnected and the RPC failing at once. In that window the UI says Blocked and ConnectTunnel still proceeds. TunnelDown normally follows a verified state where lockdown was already on.",
+  "fix": "On a false return, raise a notice, report a non-blocked or error status, and schedule a lockdown re-assert with backoff (also on health ticks in every phase while hold_block is set). Do not report Blocked as confirmed. Still allow ConnectTunnel only if it can only increase protection; never relax anything on failure."
+ },
+ {
+  "title": "Service shutdown stops the VPN daemon even if lockdown could not be asserted",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/driver.rs:1209-1225; crates/burrow-service/src/runtime.rs:232-238",
+  "severity": "low",
+  "reason": "Partly confirmed. A set_lockdown_mode(true) failure is only logged and vpnd is then SIGTERMed. Upstream SIGTERM with a running host counts as user-initiated and resets the firewall if lockdown is off. The 30 s timeout claim is refuted: handle.shutdown().await waits for the driver to finish shutdown() before that timeout starts. Exposure also needs --mullvad-bin (not the packaged default) and lockdown not already on, although it is normally set while connected. Separately, the unit's default control-group kill signals a supervised vpnd at the same time as the service, and TimeoutStopSec=15s is shorter than the worst-case stop.",
+  "fix": "Have shutdown return whether lockdown was confirmed by reading the settings back. If not, do not SIGTERM vpnd gracefully: send SIGUSR1 (upstream PrepareRestart, which sets lockdown) and verify, or leave the firewall in place. Note kill_on_drop and the cgroup kill, so set KillMode=mixed for supervised-daemon installs."
+ },
+ {
+  "title": "Executor is single-threaded: invalidating events are not processed during long actions (StartTailscaled up to ~100 s)",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/driver.rs:516-535 (drain_queue), :644 (StartTailscaled); crates/burrow-service/src/tailscale/supervisor.rs start_inner",
+  "severity": "low",
+  "reason": "Confirmed: inputs, including shutdown, wait until the current action returns, and start can include backoff up to 30 s plus a 30 s readiness wait. The security impact is mostly refuted. The daemon's kernel firewall blocks on tunnel loss independently and drops mesh permits outside Connected. The claimed Mode B direct-underlay window does not exist, because the daemon always routes the underlay into the tunnel and exclusions are not enforced. What remains is delayed status, disconnect and shutdown handling, and a transient Active before queued events are processed.",
+  "fix": "Run StartTailscaled as a generation-tagged cancellable task and select on the input channel. Cancel on a generation bump and await a verified stop before any later action, preserving serial ordering of policy actions."
+ },
+ {
+  "title": "Modes C and D compile no mesh policy (no guard, no permits), and Mode B's underlay flag is dropped by the daemon",
+  "refuted": false,
+  "file_line": "crates/burrow-service/src/policy.rs:46-51; patches/mullvad/0007 to_policy_for; patches/mullvad/0008 set_mesh_policy (routing_rules(self.mesh_table_id, true))",
+  "severity": "medium",
+  "reason": "Confirmed. C and D return None, so there is no guard and no mesh routing, and the verifier expects none. MeshPolicy carries no underlay_via_tunnel field, so B gets the same in-tunnel rules as A. With allow_lan, the fc00::/7 LAN permit covers the tailnet ULA without the guard. The underlay leak risk is limited: the daemon firewall still rejects marked non-tunnel traffic, and B errs on the stricter side. The larger effect is that C and D lack documented behaviour, and D is unreachable today.",
+  "fix": "Install at least the guard and underlay routing for C and D (no permits until correctly designed) and verify the guard in every mode that runs tailscaled. Until direct underlay is implemented, reject B (and C direct) or report it as unsupported, keeping the underlay in the tunnel. Coordinate with the interface-ordering fix in the first finding so C and D do not inherit it."
+ },
+ {
+  "title": "Safety inputs defined in the orchestrator are never fed by the driver; identity tracker unused",
+  "refuted": false,
+  "file_line": "crates/burrow-core/src/orchestrator.rs:530-566; crates/burrow-core/src/split_tunnel/identity.rs:50-65",
+  "severity": "low",
+  "reason": "Confirmed by search: TailscaledObservedRunning, ExitNodeSelectionChanged and UnderlayChangeRequested are fed only in tests, and IdentityTracker is unused outside core. These are unwired features that currently fail closed: D cannot activate, direct underlay is declared unavailable in the UI, and exclusions are not enforced. An out-of-band tailscaled on Burrow's private root-only socket is unlikely. The same_as partial-identity match is real but latent and intentional per its doc and test.",
+  "fix": "Wire the LocalAPI observers before enabling D, and report D and C-direct as unavailable until then. Before exclusions are enforced, require sha256 on both sides (absent means not the same) and update the same_as test."
+ }
+]

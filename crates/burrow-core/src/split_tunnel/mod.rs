@@ -202,6 +202,8 @@ impl fmt::Display for RuleId {
 pub struct ProtectedComponents {
     names: BTreeSet<String>,
     paths: BTreeSet<ExecutablePath>,
+    #[serde(skip)]
+    tailscaled_paths: BTreeSet<ExecutablePath>,
 }
 
 /// Default protected executable names (stems, lowercase).
@@ -230,6 +232,7 @@ impl Default for ProtectedComponents {
                 .map(|s| (*s).to_owned())
                 .collect(),
             paths: BTreeSet::new(),
+            tailscaled_paths: BTreeSet::new(),
         }
     }
 }
@@ -242,6 +245,15 @@ impl ProtectedComponents {
         self
     }
 
+    /// Adds the installed Tailscale daemon path so its mode-specific egress
+    /// policy also applies when the binary has a nonstandard filename.
+    pub fn with_tailscaled_path(mut self, path: ExecutablePath) -> Self {
+        self.names.insert(path.protected_match_key());
+        self.paths.insert(path.clone());
+        self.tailscaled_paths.insert(path);
+        self
+    }
+
     /// Whether `path` is protected.
     pub fn is_protected(&self, path: &ExecutablePath) -> bool {
         self.paths.contains(path) || self.names.contains(&path.protected_match_key())
@@ -249,7 +261,7 @@ impl ProtectedComponents {
 
     /// Whether `path` is the tailnet daemon (by name or registered path).
     pub fn is_tailscaled(&self, path: &ExecutablePath) -> bool {
-        path.protected_match_key() == "tailscaled"
+        path.protected_match_key() == "tailscaled" || self.tailscaled_paths.contains(path)
     }
 }
 
@@ -677,6 +689,13 @@ impl RuleSet {
                 flow.destination
             ));
             return Decision::new(Egress::Tailnet, None, why);
+        }
+        if cidr::is_mullvad_in_tunnel_addr(&flow.destination) {
+            why.push(format!(
+                "{} is a Mullvad in-tunnel gateway or DNS resolver: split-tunnel rules cannot bypass the VPN tunnel.",
+                flow.destination
+            ));
+            return Decision::new(Egress::MullvadTunnel, None, why);
         }
         if let Some(exe) = &flow.executable
             && protected.is_protected(exe)

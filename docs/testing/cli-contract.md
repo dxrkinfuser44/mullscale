@@ -12,6 +12,8 @@ All `burrow` subcommands accept these global options (or their environment varia
 | `--json` | `BURROW_OUTPUT_JSON` | `false` | Emit machine-readable JSON on stdout |
 | `--timeout <SECS>` | `BURROW_TIMEOUT_SECS` | `15` | IPC/operation timeout in seconds |
 
+The client verifies the server before sending anything: the socket peer must be uid 0 (Windows: the pipe owner must be SYSTEM or Administrators). A failing server gives exit code `3`. In **debug builds only**, `BURROW_TEST_ALLOW_UNVERIFIED_SERVER=1` skips this so tests can use an unprivileged fake service; release builds ignore the variable, so a harness driving release binaries must run `burrow-service` as root.
+
 ### `burrow-service` Isolation Flags (Test Harness)
 
 When launched inside a test network namespace (`ip netns exec <ns> burrow-service ...`), `burrow-service` must honor isolated paths so it never touches host `/run`, `/var/lib`, or `/etc`:
@@ -96,12 +98,13 @@ Connects the Mullvad tunnel with mesh integration enabled for the current mode.
 
 Disconnects the Mullvad tunnel and tears down Burrow-managed mesh rules cleanly (unless lockdown/always-require-VPN is explicitly configured).
 
-### `burrow tailnet up [--login-server <URL>] [--auth-key <KEY>] [--wait] [--json]`
+### `burrow tailnet up [--login-server <URL>] [--auth-key-file <PATH|->] [--auth-key <KEY>] [--wait] [--json]`
 
 Starts/brings up `tailscaled` under `burrow-service` supervision.
 
 - In Mode A, `burrow-service` **must** verify Mullvad firewall/mesh policy is active *before* starting `tailscaled` (see `docs/security/threat-model.md`). If Mullvad is not connected/locked down, `burrow tailnet up` must refuse with exit code `4`.
 - `--login-server <URL>`: optional custom/mock coordination server URL for isolated tests.
+- `--auth-key-file <PATH|->`: read the key from a file or from stdin (one line, at most 4 KiB). Conflicts with `--auth-key`, which works but warns on stderr because argv is world-readable.
 - `--wait`: wait until `tailnet.state == "running"` and `tailnet_ip` is assigned.
 
 ### `burrow tailnet down [--json]`

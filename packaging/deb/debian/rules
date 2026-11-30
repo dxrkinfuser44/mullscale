@@ -9,11 +9,11 @@ else
 endif
 
 %:
-	dh $@ --with systemd
+	dh $@
 
 override_dh_auto_build:
 	bash -c 'source scripts/ci/repro-env.sh && \
-	  scripts/ci/verify-checksums.sh --target "$(RUST_TARGET)" --dir "target/bundle/$(RUST_TARGET)" && \
+	  bash scripts/ci/verify-checksums.sh --target "$(RUST_TARGET)" --dir "target/bundle/$(RUST_TARGET)" && \
 	  cargo build --release --locked --target "$(RUST_TARGET)" -p burrow-service -p burrow-cli -p burrow-ui'
 
 override_dh_auto_install:
@@ -23,7 +23,12 @@ override_dh_auto_install:
 	install -Dm755 "target/bundle/$(RUST_TARGET)/tailscaled" debian/burrow/usr/lib/burrow/tailscaled
 	install -Dm755 "target/bundle/$(RUST_TARGET)/burrow-mullvad-daemon" debian/burrow/usr/lib/burrow/burrow-mullvad-daemon
 	install -Dm644 packaging/systemd/burrow-service.service debian/burrow/lib/systemd/system/burrow-service.service
+	install -Dm644 packaging/systemd/burrow-vpnd.service debian/burrow/lib/systemd/system/burrow-vpnd.service
+	install -Dm644 packaging/systemd/burrow-vpnd-early-boot.service debian/burrow/lib/systemd/system/burrow-vpnd-early-boot.service
+	install -Dm644 packaging/systemd/burrow.sysusers debian/burrow/usr/lib/sysusers.d/burrow.conf
 	install -Dm644 LICENSE debian/burrow/usr/share/doc/burrow/copyright
 
 override_dh_installsystemd:
-	dh_installsystemd --name=burrow-service
+	# Neither enable nor start: the services block traffic until an account is
+	# logged in, which is untested. The user opts in with systemctl enable.
+	dh_installsystemd --no-enable --no-start

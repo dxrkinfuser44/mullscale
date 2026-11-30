@@ -9,6 +9,7 @@
 
 pub mod grpc;
 pub mod mesh_ext;
+pub mod share_ext;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
 
@@ -17,8 +18,9 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 
+use burrow_core::device_share::VaultLocator;
 use burrow_core::profile::ProtocolSettings;
-use burrow_core::redact::Redactor;
+use burrow_core::redact::{REDACTED, Redactor, SecretString};
 use burrow_proto::v1;
 use ipnet::IpNet;
 use tokio_stream::Stream;
@@ -259,8 +261,90 @@ pub struct MeshStatus {
     pub enforced: bool,
 }
 
+/// Account/device login state reported by the VPN daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountDeviceState {
+    /// Logged in to an account with a registered device.
+    LoggedIn,
+    /// Not logged in.
+    LoggedOut,
+    /// Current device was revoked from the account.
+    Revoked,
+}
+
+/// Account/device status without any account number or private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDeviceInfo {
+    /// Login state.
+    pub state: AccountDeviceState,
+    /// Human-readable device name (empty when logged out).
+    pub device_name: String,
+    /// Daemon device identifier (empty when logged out).
+    pub device_id: String,
+    /// Account expiry as Unix seconds, when available.
+    pub expiry_unix_secs: Option<i64>,
+}
+
+/// Request to export an encrypted device-share bundle from the daemon.
+#[derive(Clone)]
+pub struct DaemonShareExportReq {
+    /// Passphrase used to seal the bundle (never logged).
+    pub passphrase: SecretString,
+    /// Optional shared vault locator.
+    pub vault: Option<VaultLocator>,
+    /// Bundle lifetime in seconds (capped at 24 h).
+    pub ttl_secs: u64,
+}
+
+impl fmt::Debug for DaemonShareExportReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonShareExportReq")
+            .field("passphrase", &REDACTED)
+            .field("vault", &self.vault)
+            .field("ttl_secs", &self.ttl_secs)
+            .finish()
+    }
+}
+
+/// Request to import an encrypted device-share bundle into the daemon.
+#[derive(Clone)]
+pub struct DaemonShareImportReq {
+    /// Encrypted `*.burrowshare` bundle bytes.
+    pub bundle: Vec<u8>,
+    /// Passphrase used to unseal the bundle (never logged).
+    pub passphrase: SecretString,
+    /// Optional account number (never logged).
+    pub account_number: Option<SecretString>,
+    /// Validate without applying.
+    pub dry_run: bool,
+    /// Confirm replacing an existing device on this OS.
+    pub confirm_remove_current_device: bool,
+}
+
+impl fmt::Debug for DaemonShareImportReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonShareImportReq")
+            .field("bundle_len", &self.bundle.len())
+            .field("passphrase", &REDACTED)
+            .field(
+                "account_number",
+                &self.account_number.as_ref().map(|_| REDACTED),
+            )
+            .field("dry_run", &self.dry_run)
+            .field(
+                "confirm_remove_current_device",
+                &self.confirm_remove_current_device,
+            )
+            .finish()
+    }
+}
+
 /// Operations burrow-service performs on the VPN daemon.
 pub trait MullvadControl: Send + Sync + 'static {
+    /// Version string the daemon reports.
+    fn daemon_version(&self) -> BoxFut<'_, Result<String, MullvadError>> {
+        Box::pin(async { Err(MullvadError::Unsupported("GetCurrentVersion")) })
+    }
     /// Current tunnel state.
     fn tunnel_state(&self) -> BoxFut<'_, Result<TunnelInfo, MullvadError>>;
     /// Current settings.
@@ -293,6 +377,36 @@ pub trait MullvadControl: Send + Sync + 'static {
     ) -> BoxFut<'_, Result<(), MullvadError>>;
     /// Reads back the mesh-integration state.
     fn mesh_status(&self) -> BoxFut<'_, Result<MeshStatus, MullvadError>>;
+    /// Logs in to a VPN account. The account number is never logged.
+    fn login_account(&self, account_number: SecretString) -> BoxFut<'_, Result<(), MullvadError>>;
+    /// Logs out of the current VPN account.
+    fn logout_account(&self) -> BoxFut<'_, Result<(), MullvadError>>;
+    /// Returns the current account/device status (without secrets).
+    fn account_status(&self) -> BoxFut<'_, Result<AccountDeviceInfo, MullvadError>>;
+    /// Reads the daemon's device-share status.
+    fn device_share_status(&self)
+    -> BoxFut<'_, Result<share_ext::DaemonShareStatus, MullvadError>>;
+    /// Exports an encrypted device-share bundle from the daemon.
+    fn export_device_share(
+        &self,
+        req: DaemonShareExportReq,
+    ) -> BoxFut<'_, Result<Vec<u8>, MullvadError>>;
+    /// Imports an encrypted device-share bundle into the daemon.
+    fn import_device_share(
+        &self,
+        req: DaemonShareImportReq,
+    ) -> BoxFut<'_, Result<share_ext::DaemonShareStatus, MullvadError>>;
+    /// Explicitly takes over a stale shared device on the same device id.
+    fn takeover_device_share(
+        &self,
+        expected_device_id: String,
+    ) -> BoxFut<'_, Result<share_ext::DaemonShareStatus, MullvadError>>;
+    /// Leaves the device share on this OS (optionally deleting the device).
+    fn leave_device_share(
+        &self,
+        remove_device_from_account: bool,
+        expected_device_id: String,
+    ) -> BoxFut<'_, Result<(), MullvadError>>;
 }
 
 impl fmt::Display for TunnelKind {

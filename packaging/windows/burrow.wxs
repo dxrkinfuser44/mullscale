@@ -30,16 +30,20 @@
               KeyPath="yes" />
         <ServiceInstall Id="BurrowServiceInstall"
                         Type="ownProcess"
-                        Name="BurrowService"
-                        DisplayName="Burrow VPN Service"
-                        Description="Privileged service coordinating Mullvad VPN and Tailscale mesh routing."
-                        Start="auto"
+                        Name="burrow-service"
+                        Arguments="service-run"
+                        DisplayName="Burrow Service"
+                        Description="Privileged service coordinating the Burrow VPN daemon and the tailnet daemon; fail-closed."
+                        Start="demand"
                         Account="LocalSystem"
                         ErrorControl="normal"
                         Vital="yes" />
+        <!-- Never started by the installer: the service body returns
+             Unsupported until the Windows daemon clients are wired, and a
+             stop must never take the VPN daemon's firewall down. Switch to
+             Start="auto" / Start="install" only together with that work. -->
         <ServiceControl Id="BurrowServiceControl"
-                        Name="BurrowService"
-                        Start="install"
+                        Name="burrow-service"
                         Stop="both"
                         Remove="uninstall"
                         Wait="yes" />
@@ -83,12 +87,46 @@
         <File Id="tailscaled.exe"
               Source="$(var.BundleDir)\tailscaled.exe"
               KeyPath="yes" />
+        <!-- Own name, state directory and LocalAPI pipe: never the stock
+             "Tailscale" service, its state or its pipe. Started on demand by
+             burrow-service only. -->
+        <ServiceInstall Id="BurrowTailnetdInstall"
+                        Type="ownProcess"
+                        Name="burrow-tailnetd"
+                        Arguments="--statedir=&quot;[CommonAppDataFolder]Burrow\tailnetd&quot; --socket=\\.\pipe\ProtectedPrefix\Administrators\Burrow\tailnetd"
+                        DisplayName="Burrow Tailnet Daemon"
+                        Description="Tailscale daemon run by Burrow, separate from any other Tailscale installation."
+                        Start="demand"
+                        Account="LocalSystem"
+                        ErrorControl="normal" />
+        <ServiceControl Id="BurrowTailnetdControl"
+                        Name="burrow-tailnetd"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
       </Component>
 
       <Component Id="MullvadDaemonExe" Guid="7E8F9A0B-1C2D-4345-E6F7-A8B9C0D1E2F3">
         <File Id="burrow_mullvad_daemon.exe"
               Source="$(var.BundleDir)\burrow-mullvad-daemon.exe"
               KeyPath="yes" />
+        <!-- Registered under the name the patched daemon uses for itself
+             (patches/mullvad/0001), never "MullvadVPN". Removing the service
+             on uninstall is intentional; stopping it is left to burrow-service
+             so the blocking firewall is not dropped by the installer. -->
+        <ServiceInstall Id="BurrowVpndInstall"
+                        Type="ownProcess"
+                        Name="BurrowVpnd"
+                        Arguments="--run-as-service"
+                        DisplayName="Burrow VPN Daemon"
+                        Description="Patched VPN daemon controlled by burrow-service."
+                        Start="demand"
+                        Account="LocalSystem"
+                        ErrorControl="normal" />
+        <ServiceControl Id="BurrowVpndControl"
+                        Name="BurrowVpnd"
+                        Remove="uninstall"
+                        Wait="yes" />
       </Component>
     </ComponentGroup>
 

@@ -1,7 +1,7 @@
 //! Unprivileged command-line client for `burrow-service`.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use burrow_core::mode::{RoutingMode, check_mode_request};
 use burrow_core::profile::{
     NetworkProfile, NetworkProfileDraft, Obfuscation, ProfileId, ProtocolSettings, TunnelProtocol,
 };
-use burrow_core::redact::{RedactionOptions, Redactor};
+use burrow_core::redact::{
+    RedactionOptions, Redactor, escape_terminal, escape_terminal_field as field,
+};
 use burrow_core::split_tunnel::{
     PathFlavor, ProtectedComponents, RuleAction, RuleDraft, RuleId, Severity, SplitTunnelRule,
     analyze,
@@ -93,6 +95,109 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceCommand {
+    /// Manage dual-boot device sharing on one physical computer.
+    Share {
+        #[command(subcommand)]
+        command: DeviceShareCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceShareCommand {
+    /// Show device-share status.
+    Status,
+    /// Export an encrypted bundle and print a generated 12-word passphrase once.
+    Export(DeviceShareExportArgs),
+    /// Import an encrypted enrolment bundle (*.burrowshare).
+    Import(DeviceShareImportArgs),
+    /// Take over a stale shared device on the same device ID.
+    Takeover(DeviceShareTakeoverArgs),
+    /// Leave the device share on this OS.
+    Leave(DeviceShareLeaveArgs),
+}
+
+#[derive(Debug, Args)]
+struct DeviceShareExportArgs {
+    /// Output bundle path.
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    /// Optional GPT PARTUUID of a shared ESP or FAT32/exFAT vault partition.
+    #[arg(long, value_name = "PARTUUID")]
+    vault: Option<String>,
+    /// Relative path inside the vault volume (default: EFI/Burrow/share.vault).
+    #[arg(
+        long,
+        value_name = "REL_PATH",
+        default_value = "EFI/Burrow/share.vault"
+    )]
+    vault_path: String,
+    /// Bundle lifetime in seconds (max 86400 = 24h).
+    #[arg(long, default_value_t = 86_400)]
+    ttl_seconds: u64,
+}
+
+#[derive(Debug, Args)]
+struct DeviceShareImportArgs {
+    /// Input bundle file (*.burrowshare).
+    file: PathBuf,
+    /// Read passphrase from file or `-` (stdin); if omitted, prompt on stdin.
+    #[arg(long, value_name = "PATH|-")]
+    passphrase_file: Option<PathBuf>,
+    /// Optional account number file or `-` (stdin) if not already logged in.
+    #[arg(long, value_name = "PATH|-")]
+    account_file: Option<PathBuf>,
+    /// Validate bundle and hardware factors without modifying daemon state.
+    #[arg(long)]
+    dry_run: bool,
+    /// Confirm deleting any existing device on this OS before adopting the shared one.
+    #[arg(long)]
+    confirm_remove_current_device: bool,
+}
+
+#[derive(Debug, Args)]
+struct DeviceShareTakeoverArgs {
+    /// Expected device ID (defaults to current shared device ID if omitted).
+    #[arg(long)]
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct DeviceShareLeaveArgs {
+    /// Also delete the shared device from the Mullvad account (revokes all OSes).
+    #[arg(long)]
+    remove_device: bool,
+    /// Expected device ID (defaults to current shared device ID if omitted).
+    #[arg(long)]
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountCommand {
+    /// Log in to a VPN account (account number is read from a file or stdin, never argv/env).
+    Login(AccountLoginArgs),
+    /// Log out of the current VPN account.
+    Logout,
+    /// Show the current account and device status.
+    Status,
+}
+
+#[derive(Debug, Args)]
+struct AccountLoginArgs {
+    /// Read the account number from this file, or from standard input when `-`.
+    #[arg(long, value_name = "PATH|-")]
+    account_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -113,6 +218,7 @@ struct WaitArgs {
 
 #[derive(Debug, Args)]
 struct ConnectArgs {
+    /// Exact relay hostname from `burrow relay list`.
     #[arg(long)]
     relay: Option<String>,
     #[arg(long)]
@@ -132,10 +238,173 @@ enum TailnetCommand {
 struct TailnetUpArgs {
     #[arg(long)]
     login_server: Option<String>,
-    #[arg(long, hide_env_values = true)]
+    /// Auth key on the command line. Visible to every local user in the
+    /// process list: prefer `--auth-key-file`.
+    #[arg(long, hide_env_values = true, conflicts_with = "auth_key_file")]
     auth_key: Option<String>,
+    /// Read the auth key from this file, or from standard input when `-`.
+    #[arg(long, value_name = "PATH|-")]
+    auth_key_file: Option<PathBuf>,
     #[arg(long)]
     wait: bool,
+}
+
+/// Longest auth key accepted from a file or stdin.
+const MAX_AUTH_KEY_BYTES: u64 = 4096;
+
+/// Longest account-number file accepted from a file or stdin.
+const MAX_ACCOUNT_FILE_BYTES: u64 = 256;
+
+fn parse_account_number_text(text: &str) -> Result<String, CliError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid("account number is empty"));
+    }
+    let digits: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .collect();
+    if !(10..=32).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::invalid(
+            "account number must be 10 to 32 ASCII digits",
+        ));
+    }
+    Ok(digits)
+}
+
+fn read_account_number(source: Option<&Path>) -> Result<String, CliError> {
+    use std::io::{BufRead, IsTerminal, Read};
+    let mut buf = Vec::new();
+    match source {
+        Some(path) if path != Path::new("-") => {
+            std::fs::File::open(path)
+                .and_then(|f| f.take(MAX_ACCOUNT_FILE_BYTES + 1).read_to_end(&mut buf))
+                .map_err(|e| CliError::invalid(format!("cannot read account file: {e}")))?;
+        }
+        _ if std::io::stdin().is_terminal() => {
+            buf = rpassword::prompt_password("Account number: ")
+                .map_err(|e| CliError::invalid(format!("cannot read account number: {e}")))?
+                .into_bytes();
+        }
+        _ => {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            stdin
+                .lock()
+                .take(MAX_ACCOUNT_FILE_BYTES + 1)
+                .read_line(&mut line)
+                .map_err(|e| CliError::invalid(format!("cannot read account number: {e}")))?;
+            buf = line.into_bytes();
+        }
+    }
+    if buf.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
+        return Err(CliError::invalid("account number input is too large"));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| CliError::invalid("account number input is not valid UTF-8"))?;
+    parse_account_number_text(&text)
+}
+
+fn read_passphrase(source: Option<&Path>) -> Result<String, CliError> {
+    use std::io::{BufRead, IsTerminal, Read};
+    let mut buf = Vec::new();
+    match source {
+        Some(path) if path != Path::new("-") => {
+            std::fs::File::open(path)
+                .and_then(|f| f.take(1025).read_to_end(&mut buf))
+                .map_err(|e| CliError::invalid(format!("cannot read passphrase file: {e}")))?;
+        }
+        _ if std::io::stdin().is_terminal() => {
+            buf = rpassword::prompt_password("Passphrase: ")
+                .map_err(|e| CliError::invalid(format!("cannot read passphrase: {e}")))?
+                .into_bytes();
+        }
+        _ => {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            stdin
+                .lock()
+                .take(1025)
+                .read_line(&mut line)
+                .map_err(|e| CliError::invalid(format!("cannot read passphrase: {e}")))?;
+            buf = line.into_bytes();
+        }
+    }
+    if buf.len() > 1024 {
+        return Err(CliError::invalid("passphrase exceeds 1024 bytes"));
+    }
+    let text =
+        String::from_utf8(buf).map_err(|_| CliError::invalid("passphrase is not valid UTF-8"))?;
+    let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return Err(CliError::invalid("passphrase cannot be empty"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Writes the exported bundle, which holds the encrypted device key, to a new
+/// file readable only by its owner. An existing file or link is never
+/// followed or overwritten.
+fn write_bundle(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The key text from a file or stdin: surrounding whitespace removed, and
+/// exactly one non-empty line.
+fn parse_auth_key_text(text: &str) -> Result<String, CliError> {
+    let key = text.trim();
+    if key.is_empty() {
+        return Err(CliError::new(2, "the auth key file is empty"));
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CliError::new(
+            2,
+            "the auth key must be a single line without spaces",
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+fn read_auth_key(source: &Path) -> Result<String, CliError> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let read = if source == Path::new("-") {
+        std::io::stdin()
+            .take(MAX_AUTH_KEY_BYTES + 1)
+            .read_to_end(&mut buf)
+    } else {
+        std::fs::File::open(source)
+            .and_then(|f| f.take(MAX_AUTH_KEY_BYTES + 1).read_to_end(&mut buf))
+    };
+    read.map_err(|e| CliError::new(2, format!("cannot read the auth key: {e}")))?;
+    if buf.len() as u64 > MAX_AUTH_KEY_BYTES {
+        return Err(CliError::new(2, "the auth key file is too large"));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| CliError::new(2, "the auth key file is not valid UTF-8"))?;
+    parse_auth_key_text(&text)
+}
+
+/// The auth key from `--auth-key-file`, else `--auth-key` (with a warning:
+/// argv is readable by other local users).
+fn resolve_auth_key(args: &TailnetUpArgs) -> Result<Option<String>, CliError> {
+    if let Some(source) = &args.auth_key_file {
+        return read_auth_key(source).map(Some);
+    }
+    if args.auth_key.is_some() {
+        eprintln!(
+            "warning: --auth-key is visible to other users in the process list; \
+             use --auth-key-file <PATH> or --auth-key-file - (stdin) instead"
+        );
+    }
+    Ok(args.auth_key.clone())
 }
 
 impl std::fmt::Debug for TailnetUpArgs {
@@ -144,6 +413,7 @@ impl std::fmt::Debug for TailnetUpArgs {
             .debug_struct("TailnetUpArgs")
             .field("login_server", &self.login_server)
             .field("auth_key", &self.auth_key.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_key_file", &self.auth_key_file)
             .field("wait", &self.wait)
             .finish()
     }
@@ -364,8 +634,119 @@ fn render_json(value: Value) -> Result<String, CliError> {
     Ok(redactor().redact(&encoded).text)
 }
 
+/// Text for a terminal: secrets removed, then control and look-alike
+/// characters made visible so service- or tailnet-derived strings cannot
+/// drive the terminal. JSON output is not affected.
+fn printable(value: &str) -> String {
+    escape_terminal(&redactor().redact(value).text)
+}
+
 fn output_human(value: impl AsRef<str>) {
-    println!("{}", redactor().redact(value.as_ref()).text);
+    println!("{}", printable(value.as_ref()));
+}
+
+fn profiles_human(profiles: &[v1::NetworkProfile]) -> String {
+    profiles
+        .iter()
+        .map(|p| {
+            format!(
+                "{} ({}) | Mode {}",
+                field(&p.name),
+                field(&p.ssid),
+                grpc_mode(p.mode).map_or_else(|_| "?".into(), |m| m.to_string())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn countries_human(countries: &[v1::RelayCountry]) -> String {
+    countries
+        .iter()
+        .map(|c| format!("{} ({})", field(&c.name), field(&c.code)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn json_account_status(s: &v1::AccountStatus) -> Value {
+    let state = match v1::AccountDeviceState::try_from(s.state) {
+        Ok(v1::AccountDeviceState::LoggedIn) => "logged_in",
+        Ok(v1::AccountDeviceState::LoggedOut) => "logged_out",
+        Ok(v1::AccountDeviceState::Revoked) => "revoked",
+        _ => "unspecified",
+    };
+    json!({
+        "state": state,
+        "device_name": s.device_name,
+        "device_id": s.device_id,
+        "expiry_unix_secs": s.expiry.as_ref().map(|t| t.seconds),
+    })
+}
+
+fn account_status_human(s: &v1::AccountStatus) -> String {
+    match v1::AccountDeviceState::try_from(s.state) {
+        Ok(v1::AccountDeviceState::LoggedIn) => {
+            let mut line = format!("logged in; device: {}", field(&s.device_name));
+            if !s.device_id.is_empty() {
+                line.push_str(&format!(" ({})", field(&s.device_id)));
+            }
+            if let Some(exp) = &s.expiry {
+                line.push_str(&format!("; expiry_unix={}", exp.seconds));
+            }
+            line
+        }
+        Ok(v1::AccountDeviceState::LoggedOut) => "logged out".into(),
+        Ok(v1::AccountDeviceState::Revoked) => "revoked".into(),
+        _ => "unknown".into(),
+    }
+}
+
+fn json_device_share_status(s: &v1::DeviceShareStatus) -> Value {
+    let state = match v1::DeviceShareState::try_from(s.state) {
+        Ok(v1::DeviceShareState::NotShared) => "not_shared",
+        Ok(v1::DeviceShareState::Healthy) => "healthy",
+        Ok(v1::DeviceShareState::NoVault) => "no_vault",
+        Ok(v1::DeviceShareState::VaultUnavailable) => "vault_unavailable",
+        Ok(v1::DeviceShareState::Stale) => "stale",
+        Ok(v1::DeviceShareState::WrongMachine) => "wrong_machine",
+        Ok(v1::DeviceShareState::Revoked) => "revoked",
+        Ok(v1::DeviceShareState::Corrupt) => "corrupt",
+        _ => "unspecified",
+    };
+    json!({
+        "state": state,
+        "device_name": s.device_name,
+        "device_id": s.device_id,
+        "key_generation": s.key_generation,
+        "bound_factors": s.bound_factors,
+        "guidance": s.guidance,
+    })
+}
+
+fn device_share_status_human(s: &v1::DeviceShareStatus) -> String {
+    let state_str = match v1::DeviceShareState::try_from(s.state) {
+        Ok(v1::DeviceShareState::NotShared) => return "not shared".into(),
+        Ok(v1::DeviceShareState::Healthy) => "healthy",
+        Ok(v1::DeviceShareState::NoVault) => "no vault",
+        Ok(v1::DeviceShareState::VaultUnavailable) => "vault unavailable",
+        Ok(v1::DeviceShareState::Stale) => "stale (blocked)",
+        Ok(v1::DeviceShareState::WrongMachine) => "wrong machine (blocked)",
+        Ok(v1::DeviceShareState::Revoked) => "revoked (blocked)",
+        _ => "corrupt (blocked)",
+    };
+    let mut out = format!(
+        "shared device: {} ({state_str}, generation {})",
+        field(&s.device_name),
+        s.key_generation
+    );
+    if !s.bound_factors.is_empty() {
+        let factors: Vec<String> = s.bound_factors.iter().map(|f| field(f)).collect();
+        out.push_str(&format!("; bound to: {}", factors.join(", ")));
+    }
+    if !s.guidance.is_empty() {
+        out.push_str(&format!("\n{}", field(&s.guidance)));
+    }
+    out
 }
 
 fn output(json_mode: bool, value: Value, human: impl AsRef<str>) -> Result<(), CliError> {
@@ -446,7 +827,11 @@ fn status_json(state: &v1::State) -> Result<Value, CliError> {
     let tailnet = state.tailnet.as_ref();
     Ok(json!({
         "state": state_name(state),
-        "mode": grpc_mode(state.target_mode)?.to_string(),
+        "mode": if unmanaged(state) {
+            Value::Null
+        } else {
+            Value::from(grpc_mode(state.target_mode)?.to_string())
+        },
         "lockdown": state.lockdown_enabled,
         "fail_closed": state.protection == v1::ProtectionStatus::Blocked as i32
             || state.phase == v1::OrchestratorPhase::Blocked as i32,
@@ -475,7 +860,33 @@ fn tailnet_json(status: &v1::TailnetStatus) -> Value {
     })
 }
 
+/// Installed apps report no routing mode: show the settings they do have.
+fn settings_human(s: &v1::Settings) -> String {
+    if let Ok(mode) = grpc_mode(s.default_mode) {
+        return format!("default mode {mode}");
+    }
+    let on = |b: bool| if b { "on" } else { "off" };
+    format!(
+        "lockdown {} | LAN access {} | auto-connect {}",
+        on(s.lockdown_enabled),
+        on(s.allow_lan),
+        on(s.auto_connect)
+    )
+}
+
+/// The service is driving separately installed apps (no Burrow guarantee).
+fn unmanaged(state: &v1::State) -> bool {
+    state.protection == v1::ProtectionStatus::Unmanaged as i32
+}
+
 fn state_human(state: &v1::State) -> String {
+    if unmanaged(state) {
+        return format!(
+            "{} | installed apps, not verified by Burrow | lockdown {}",
+            state_name(state),
+            if state.lockdown_enabled { "on" } else { "off" }
+        );
+    }
     let mode =
         grpc_mode(state.target_mode).map_or_else(|_| "unknown".to_owned(), |m| m.to_string());
     format!(
@@ -758,9 +1169,7 @@ fn validate_command(command: &Command) -> Result<(), CliError> {
                 ));
             }
             if let Some(relay) = args.relay.as_deref() {
-                relay
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|_| CliError::invalid("--relay must be an IP:PORT socket address"))?;
+                validate_relay_hostname(relay)?;
             }
             if let Some(location) = args.location.as_deref() {
                 location_from_code(location)?;
@@ -903,6 +1312,50 @@ fn location_from_code(code: &str) -> Result<v1::RelayLocation, CliError> {
     })
 }
 
+fn validate_relay_hostname(hostname: &str) -> Result<(), CliError> {
+    if hostname.is_empty()
+        || hostname.len() > 64
+        || hostname.starts_with('-')
+        || !hostname
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(CliError::invalid(
+            "--relay must be a lowercase relay hostname from `burrow relay list`",
+        ));
+    }
+    Ok(())
+}
+
+fn relay_location_from_list(
+    countries: &[v1::RelayCountry],
+    hostname: &str,
+) -> Result<v1::RelayLocation, CliError> {
+    let mut locations = countries.iter().flat_map(|country| {
+        country.cities.iter().flat_map(move |city| {
+            city.relays
+                .iter()
+                .filter(move |relay| relay.hostname == hostname)
+                .map(move |_| v1::RelayLocation {
+                    country_code: country.code.clone(),
+                    city_code: city.code.clone(),
+                    hostname: hostname.to_owned(),
+                })
+        })
+    });
+    let Some(location) = locations.next() else {
+        return Err(CliError::invalid(format!(
+            "relay hostname {hostname:?} was not found in the service relay list"
+        )));
+    };
+    if locations.next().is_some() {
+        return Err(CliError::invalid(format!(
+            "relay hostname {hostname:?} is ambiguous in the service relay list"
+        )));
+    }
+    Ok(location)
+}
+
 fn parse_bool(raw: &str) -> bool {
     raw == "on"
 }
@@ -975,14 +1428,13 @@ async fn execute(
         }
         Command::Connect(args) => {
             if let Some(relay) = args.relay {
-                let socket: std::net::SocketAddr = relay
-                    .parse()
-                    .map_err(|_| CliError::invalid("--relay must be an IP:PORT socket address"))?;
-                let location = v1::RelayLocation {
-                    country_code: String::new(),
-                    city_code: String::new(),
-                    hostname: socket.to_string(),
-                };
+                validate_relay_hostname(&relay)?;
+                let relays = client
+                    .list_relays(v1::ListRelaysRequest {})
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                let location = relay_location_from_list(&relays.countries, &relay)?;
                 client
                     .set_location(v1::SetLocationRequest {
                         location: Some(location),
@@ -998,10 +1450,18 @@ async fn execute(
                     .await
                     .map_err(CliError::from_status)?;
             }
-            client
-                .set_mesh_integration(v1::SetMeshIntegrationRequest { enabled: true })
+            // Installed apps have no mesh integration to switch on.
+            let harness = client
+                .get_state(v1::GetStateRequest {})
                 .await
-                .map_err(CliError::from_status)?;
+                .map_err(CliError::from_status)?
+                .into_inner();
+            if !unmanaged(&harness) {
+                client
+                    .set_mesh_integration(v1::SetMeshIntegrationRequest { enabled: true })
+                    .await
+                    .map_err(CliError::from_status)?;
+            }
             let response = client
                 .start_connection(v1::StartConnectionRequest {
                     mode: v1::RoutingMode::Unspecified.into(),
@@ -1067,7 +1527,7 @@ async fn execute(
         Command::Tailnet {
             command: TailnetCommand::Up(args),
         } => {
-            let auth_key = args.auth_key;
+            let auth_key = resolve_auth_key(&args)?;
             let result = client
                 .tailnet_up(v1::TailnetUpRequest {
                     auth_key: auth_key.clone().unwrap_or_default(),
@@ -1176,19 +1636,7 @@ async fn execute(
                 .map_err(CliError::from_status)?
                 .into_inner();
             let profiles: Vec<_> = response.profiles.iter().map(json_profile).collect();
-            let human = response
-                .profiles
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{} ({}) | Mode {}",
-                        p.name,
-                        p.ssid,
-                        grpc_mode(p.mode).map_or_else(|_| "?".into(), |m| m.to_string())
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let human = profiles_human(&response.profiles);
             output(json_mode, json!({"profiles": profiles}), human)
         }
         Command::Profiles {
@@ -1215,7 +1663,11 @@ async fn execute(
             output(
                 json_mode,
                 json_profile(&result),
-                format!("created profile {} ({})", result.name, result.id),
+                format!(
+                    "created profile {} ({})",
+                    field(&result.name),
+                    field(&result.id)
+                ),
             )
         }
         Command::Profiles {
@@ -1262,7 +1714,11 @@ async fn execute(
             output(
                 json_mode,
                 json_profile(&result),
-                format!("updated profile {} ({})", result.name, result.id),
+                format!(
+                    "updated profile {} ({})",
+                    field(&result.name),
+                    field(&result.id)
+                ),
             )
         }
         Command::Profiles {
@@ -1276,7 +1732,7 @@ async fn execute(
             output(
                 json_mode,
                 json!({"deleted": id}),
-                format!("deleted profile {id}"),
+                format!("deleted profile {}", field(&id)),
             )
         }
         Command::SplitTunnel {
@@ -1313,7 +1769,7 @@ async fn execute(
             output(
                 json_mode,
                 json_rule(&result),
-                format!("created split-tunnel rule {}", result.id),
+                format!("created split-tunnel rule {}", field(&result.id)),
             )
         }
         Command::SplitTunnel {
@@ -1341,7 +1797,7 @@ async fn execute(
             output(
                 json_mode,
                 json_rule(&result),
-                format!("updated split-tunnel rule {}", result.id),
+                format!("updated split-tunnel rule {}", field(&result.id)),
             )
         }
         Command::SplitTunnel {
@@ -1359,7 +1815,7 @@ async fn execute(
             output(
                 json_mode,
                 json!({"deleted": id}),
-                format!("deleted split-tunnel rule {id}"),
+                format!("deleted split-tunnel rule {}", field(&id)),
             )
         }
         Command::InspectPath(args) => {
@@ -1508,12 +1964,7 @@ async fn execute(
                     })
                 })
                 .collect();
-            let human = response
-                .countries
-                .iter()
-                .map(|c| format!("{} ({})", c.name, c.code))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let human = countries_human(&response.countries);
             output(json_mode, json!({"countries": countries}), human)
         }
         Command::Location {
@@ -1545,10 +1996,7 @@ async fn execute(
             output(
                 json_mode,
                 json_settings(&settings),
-                format!(
-                    "default mode {}",
-                    grpc_mode(settings.default_mode).map_or_else(|_| "?".into(), |m| m.to_string())
-                ),
+                settings_human(&settings),
             )
         }
         Command::Settings {
@@ -1664,6 +2112,179 @@ async fn execute(
                 .into_inner();
             output(json_mode, json_settings(&result), "settings updated")
         }
+        Command::Account {
+            command: AccountCommand::Login(args),
+        } => {
+            let account_number = read_account_number(args.account_file.as_deref())?;
+            let status = client
+                .login_account(v1::LoginAccountRequest { account_number })
+                .await
+                .map_err(CliError::from_status)?
+                .into_inner();
+            output(
+                json_mode,
+                json_account_status(&status),
+                account_status_human(&status),
+            )
+        }
+        Command::Account {
+            command: AccountCommand::Logout,
+        } => {
+            client
+                .logout_account(v1::LogoutAccountRequest {})
+                .await
+                .map_err(CliError::from_status)?;
+            output(json_mode, json!({ "logged_out": true }), "logged out")
+        }
+        Command::Account {
+            command: AccountCommand::Status,
+        } => {
+            let status = client
+                .get_account_status(v1::GetAccountStatusRequest {})
+                .await
+                .map_err(CliError::from_status)?
+                .into_inner();
+            output(
+                json_mode,
+                json_account_status(&status),
+                account_status_human(&status),
+            )
+        }
+        Command::Device {
+            command: DeviceCommand::Share { command },
+        } => match command {
+            DeviceShareCommand::Status => {
+                let status = client
+                    .get_device_share_status(v1::GetDeviceShareStatusRequest {})
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                output(
+                    json_mode,
+                    json_device_share_status(&status),
+                    device_share_status_human(&status),
+                )
+            }
+            DeviceShareCommand::Export(args) => {
+                let vault = args.vault.map(|gpt_partuuid| v1::DeviceShareVaultLocator {
+                    gpt_partuuid,
+                    rel_path: args.vault_path,
+                });
+                let resp = client
+                    .export_device_share(v1::ExportDeviceShareRequest {
+                        vault,
+                        ttl_seconds: args.ttl_seconds,
+                    })
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                write_bundle(&args.out, &resp.bundle)
+                    .map_err(|e| CliError::new(1, format!("cannot write bundle file: {e}")))?;
+                output(
+                    json_mode,
+                    json!({
+                        "exported": true,
+                        "bytes": resp.bundle.len(),
+                        "path": args.out.display().to_string(),
+                        "passphrase": &resp.passphrase,
+                        "passphrase_warning": "store securely; shown only once",
+                    }),
+                    format!(
+                        "exported device share bundle ({} bytes) to {}\nPassphrase (save securely; shown only once): {}",
+                        resp.bundle.len(),
+                        field(&args.out.display().to_string()),
+                        field(&resp.passphrase)
+                    ),
+                )
+            }
+            DeviceShareCommand::Import(args) => {
+                let bundle = std::fs::read(&args.file)
+                    .map_err(|e| CliError::invalid(format!("cannot read bundle file: {e}")))?;
+                let passphrase = read_passphrase(args.passphrase_file.as_deref())?;
+                let account_number = match args.account_file.as_deref() {
+                    Some(p) => read_account_number(Some(p))?,
+                    None => String::new(),
+                };
+                let status = client
+                    .import_device_share(v1::ImportDeviceShareRequest {
+                        bundle,
+                        passphrase,
+                        account_number,
+                        dry_run: args.dry_run,
+                        confirm_remove_current_device: args.confirm_remove_current_device,
+                    })
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                output(
+                    json_mode,
+                    json_device_share_status(&status),
+                    device_share_status_human(&status),
+                )
+            }
+            DeviceShareCommand::Takeover(args) => {
+                let expected_device_id = match args.device_id {
+                    Some(id) => id,
+                    None => {
+                        let cur = client
+                            .get_device_share_status(v1::GetDeviceShareStatusRequest {})
+                            .await
+                            .map_err(CliError::from_status)?
+                            .into_inner();
+                        if cur.device_id.is_empty() {
+                            return Err(CliError::invalid(
+                                "no shared device id available; pass --device-id",
+                            ));
+                        }
+                        cur.device_id
+                    }
+                };
+                let status = client
+                    .takeover_device_share(v1::TakeoverDeviceShareRequest { expected_device_id })
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                output(
+                    json_mode,
+                    json_device_share_status(&status),
+                    device_share_status_human(&status),
+                )
+            }
+            DeviceShareCommand::Leave(args) => {
+                let expected_device_id = match args.device_id {
+                    Some(id) => id,
+                    None => {
+                        let cur = client
+                            .get_device_share_status(v1::GetDeviceShareStatusRequest {})
+                            .await
+                            .map_err(CliError::from_status)?
+                            .into_inner();
+                        if cur.device_id.is_empty() {
+                            return Err(CliError::invalid(
+                                "no shared device id available; pass --device-id",
+                            ));
+                        }
+                        cur.device_id
+                    }
+                };
+                client
+                    .leave_device_share(v1::LeaveDeviceShareRequest {
+                        remove_device_from_account: args.remove_device,
+                        expected_device_id,
+                    })
+                    .await
+                    .map_err(CliError::from_status)?;
+                output(
+                    json_mode,
+                    json!({ "left": true, "removed_from_account": args.remove_device }),
+                    if args.remove_device {
+                        "left device share and removed device from account"
+                    } else {
+                        "left device share on this OS"
+                    },
+                )
+            }
+        },
         Command::Events => {
             let mut stream = client
                 .subscribe_events(v1::SubscribeEventsRequest {})
@@ -1703,52 +2324,32 @@ async fn connect(socket: PathBuf, timeout: Duration, streaming: bool) -> Result<
     if !streaming {
         endpoint = endpoint.timeout(timeout);
     }
-    #[cfg(unix)]
-    let channel = {
-        use tokio::net::UnixStream;
-        let path = socket.clone();
-        tokio::time::timeout(
-            timeout,
-            endpoint.connect_with_connector(tower::service_fn(move |_| {
-                let path = path.clone();
-                async move {
-                    UnixStream::connect(path)
-                        .await
-                        .map(hyper_util::rt::TokioIo::new)
-                }
-            })),
-        )
-        .await
-        .map_err(|_| CliError::new(5, "IPC connection timed out"))?
-        .map_err(|e| CliError::new(3, e.to_string()))?
-    };
-    #[cfg(windows)]
-    let channel = {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        tokio::time::timeout(
-            timeout,
-            endpoint.connect_with_connector(tower::service_fn(move |_| {
-                let path = socket.clone();
-                async move {
-                    ClientOptions::new()
-                        .open(path)
-                        .map(hyper_util::rt::TokioIo::new)
-                }
-            })),
-        )
-        .await
-        .map_err(|_| CliError::new(5, "IPC connection timed out"))?
-        .map_err(|e| CliError::new(3, e.to_string()))?
-    };
-    Ok(channel)
+    // The server is verified inside the connector, so nothing is sent to an
+    // impostor and every reconnect is checked again.
+    tokio::time::timeout(
+        timeout,
+        endpoint.connect_with_connector(tower::service_fn(move |_| {
+            let path = socket.clone();
+            async move {
+                burrow_proto::endpoint::connect_local(&path)
+                    .await
+                    .map(hyper_util::rt::TokioIo::new)
+            }
+        })),
+    )
+    .await
+    .map_err(|_| CliError::new(5, "IPC connection timed out"))?
+    .map_err(|e| CliError::new(3, burrow_proto::endpoint::error_chain(&e)))
 }
 
-#[tokio::main]
+// One short request per process: a single-threaded runtime avoids spawning
+// a worker per core.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            let rendered = redactor().redact(&error.to_string()).text;
+            let rendered = printable(&error.to_string());
             if error.use_stderr() {
                 eprintln!("{rendered}");
             } else {
@@ -1759,21 +2360,23 @@ async fn main() -> ExitCode {
     };
     let timeout = Duration::from_secs(cli.timeout);
     if let Err(error) = validate_command(&cli.command) {
-        eprintln!("{}", redactor().redact(&error.message).text);
+        eprintln!("{}", printable(&error.message));
         return ExitCode::from(error.code);
     }
     let streaming = matches!(&cli.command, Command::Events | Command::Watch);
     let channel = match connect(cli.socket.clone(), timeout, streaming).await {
         Ok(channel) => channel,
         Err(error) => {
-            eprintln!("{}", redactor().redact(&error.message).text);
+            eprintln!("{}", printable(&error.message));
             return ExitCode::from(error.code);
         }
     };
-    match execute(cli, BurrowClient::new(channel), timeout).await {
+    let client =
+        BurrowClient::new(channel).max_decoding_message_size(burrow_proto::MAX_RESPONSE_BYTES);
+    match execute(cli, client, timeout).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", redactor().redact(&error.message).text);
+            eprintln!("{}", printable(&error.message));
             ExitCode::from(error.code)
         }
     }
@@ -1788,6 +2391,46 @@ mod tests {
     use tonic::transport::Server;
 
     use super::*;
+
+    /// A server run by an unprivileged user must not receive a single byte.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unprivileged_pipe_server_receives_nothing() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(r"\\.\pipe\burrow-cli-test-squat-{}", std::process::id());
+        let mut server = assert_ok(ServerOptions::new().first_pipe_instance(true).create(&name));
+        let result = connect(PathBuf::from(&name), Duration::from_secs(5), false).await;
+        let error = result.err().map(|e| (e.code, e.message));
+        assert!(
+            matches!(&error, Some((3, message)) if message.contains("refusing to talk to")),
+            "{error:?}"
+        );
+        // The client may already have closed its end.
+        let _ = server.connect().await;
+        let mut received = Vec::new();
+        let _ = server.read_to_end(&mut received).await;
+        assert!(received.is_empty(), "{received:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unprivileged_unix_server_receives_nothing() {
+        use tokio::io::AsyncReadExt;
+        let path = std::env::temp_dir().join(format!("burrow-cli-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = assert_ok(tokio::net::UnixListener::bind(&path));
+        let result = connect(path.clone(), Duration::from_secs(5), false).await;
+        let (mut peer, _) = assert_ok(listener.accept().await);
+        // A test run as root is a legitimate server.
+        if assert_ok(peer.peer_cred()).uid() != 0 {
+            assert_eq!(result.err().map(|e| e.code), Some(3));
+            let mut received = Vec::new();
+            let _ = peer.read_to_end(&mut received).await;
+            assert!(received.is_empty(), "{received:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn test_state() -> v1::State {
         v1::State {
@@ -1935,7 +2578,23 @@ mod tests {
             &self,
             _: tonic::Request<v1::ListRelaysRequest>,
         ) -> Result<tonic::Response<v1::ListRelaysResponse>, Status> {
-            Err(Status::unimplemented("list_relays"))
+            self.record("list_relays".into());
+            Ok(tonic::Response::new(v1::ListRelaysResponse {
+                countries: vec![v1::RelayCountry {
+                    code: "se".into(),
+                    name: "Sweden".into(),
+                    cities: vec![v1::RelayCity {
+                        code: "got".into(),
+                        name: "Gothenburg".into(),
+                        relays: vec![v1::Relay {
+                            hostname: "se-got-wg-001".into(),
+                            active: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                }],
+            }))
         }
         async fn set_location(
             &self,
@@ -2149,6 +2808,54 @@ mod tests {
                 redactions: 2,
             }))
         }
+        async fn login_account(
+            &self,
+            _: tonic::Request<v1::LoginAccountRequest>,
+        ) -> Result<tonic::Response<v1::AccountStatus>, Status> {
+            Err(Status::unimplemented("login_account"))
+        }
+        async fn logout_account(
+            &self,
+            _: tonic::Request<v1::LogoutAccountRequest>,
+        ) -> Result<tonic::Response<v1::LogoutAccountResponse>, Status> {
+            Err(Status::unimplemented("logout_account"))
+        }
+        async fn get_account_status(
+            &self,
+            _: tonic::Request<v1::GetAccountStatusRequest>,
+        ) -> Result<tonic::Response<v1::AccountStatus>, Status> {
+            Err(Status::unimplemented("get_account_status"))
+        }
+        async fn get_device_share_status(
+            &self,
+            _: tonic::Request<v1::GetDeviceShareStatusRequest>,
+        ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
+            Err(Status::unimplemented("get_device_share_status"))
+        }
+        async fn export_device_share(
+            &self,
+            _: tonic::Request<v1::ExportDeviceShareRequest>,
+        ) -> Result<tonic::Response<v1::ExportDeviceShareResponse>, Status> {
+            Err(Status::unimplemented("export_device_share"))
+        }
+        async fn import_device_share(
+            &self,
+            _: tonic::Request<v1::ImportDeviceShareRequest>,
+        ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
+            Err(Status::unimplemented("import_device_share"))
+        }
+        async fn takeover_device_share(
+            &self,
+            _: tonic::Request<v1::TakeoverDeviceShareRequest>,
+        ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
+            Err(Status::unimplemented("takeover_device_share"))
+        }
+        async fn leave_device_share(
+            &self,
+            _: tonic::Request<v1::LeaveDeviceShareRequest>,
+        ) -> Result<tonic::Response<v1::LeaveDeviceShareResponse>, Status> {
+            Err(Status::unimplemented("leave_device_share"))
+        }
     }
 
     fn assert_ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -2243,6 +2950,35 @@ mod tests {
     }
 
     #[test]
+    fn human_output_neutralises_untrusted_strings_and_json_is_unchanged() {
+        let hostile = "evil\u{1b}]0;x\u{7}\n\u{202E}name\r";
+        let profiles = [v1::NetworkProfile {
+            name: hostile.into(),
+            ssid: "a\u{a0}b".into(),
+            mode: v1::RoutingMode::A.into(),
+            ..v1::NetworkProfile::default()
+        }];
+        let countries = [v1::RelayCountry {
+            name: hostile.into(),
+            code: "se".into(),
+            ..v1::RelayCountry::default()
+        }];
+        let escaped = "evil⟨U+001B⟩]0;x⟨U+0007⟩⟨U+000A⟩⟨U+202E⟩name⟨U+000D⟩";
+        assert_eq!(
+            printable(&profiles_human(&profiles)),
+            format!("{escaped} (a⟨U+00A0⟩b) | Mode A")
+        );
+        assert_eq!(
+            printable(&countries_human(&countries)),
+            format!("{escaped} (se)")
+        );
+        // Server error messages and multi-line reports keep their lines.
+        assert_eq!(printable("one\n\ttwo\u{1b}[31m"), "one\n\ttwo⟨U+001B⟩[31m");
+        let json = assert_ok(render_json(json!({ "name": "\u{202E}x" })));
+        assert_eq!(json, "{\"name\":\"\u{202E}x\"}");
+    }
+
+    #[test]
     fn exit_codes_and_weaker_mode_validation_follow_the_contract() {
         assert_eq!(
             CliError::from_status(Status::invalid_argument("bad")).code,
@@ -2269,9 +3005,44 @@ mod tests {
         let args = TailnetUpArgs {
             login_server: None,
             auth_key: Some(auth_key.into()),
+            auth_key_file: None,
             wait: false,
         };
         assert!(!format!("{args:?}").contains(auth_key));
+        assert_eq!(
+            resolve_auth_key(&args).ok().flatten().as_deref(),
+            Some(auth_key)
+        );
+        assert_eq!(
+            assert_ok(parse_auth_key_text("tskey-auth-x\r\n")),
+            "tskey-auth-x"
+        );
+        for bad in ["", "  \n", "a b", "a\nb", "a\u{1b}b"] {
+            assert_eq!(
+                parse_auth_key_text(bad).err().map(|e| e.code),
+                Some(2),
+                "{bad:?}"
+            );
+        }
+
+        let file = std::env::temp_dir().join(format!("burrow-key-{}", std::process::id()));
+        assert_ok(std::fs::write(&file, "tskey-auth-file\n"));
+        assert_eq!(assert_ok(read_auth_key(&file)), "tskey-auth-file");
+        assert_ok(std::fs::write(&file, vec![b'a'; 5000]));
+        assert!(read_auth_key(&file).is_err());
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            Cli::try_parse_from([
+                "burrow",
+                "tailnet",
+                "up",
+                "--auth-key",
+                "k",
+                "--auth-key-file",
+                "f"
+            ])
+            .is_err()
+        );
         assert!(selected_mode("not-a-mode").is_err());
         let invalid_mode = assert_ok(Cli::try_parse_from(["burrow", "mode", "set", "not-a-mode"]));
         assert_eq!(
@@ -2303,6 +3074,45 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn relay_hostname_resolves_only_to_a_unique_service_relay() {
+        let country = v1::RelayCountry {
+            code: "se".into(),
+            cities: vec![v1::RelayCity {
+                code: "got".into(),
+                relays: vec![v1::Relay {
+                    hostname: "se-got-wg-001".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            relay_location_from_list(std::slice::from_ref(&country), "se-got-wg-001").unwrap(),
+            v1::RelayLocation {
+                country_code: "se".into(),
+                city_code: "got".into(),
+                hostname: "se-got-wg-001".into(),
+            }
+        );
+        assert!(relay_location_from_list(std::slice::from_ref(&country), "missing").is_err());
+
+        let duplicate = v1::RelayCountry {
+            code: "no".into(),
+            cities: vec![v1::RelayCity {
+                code: "osl".into(),
+                relays: vec![v1::Relay {
+                    hostname: "se-got-wg-001".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(relay_location_from_list(&[country, duplicate], "se-got-wg-001",).is_err());
     }
 
     async fn spawn_test_service(service: RecordingService) -> (Channel, Arc<Mutex<Vec<String>>>) {
@@ -2361,7 +3171,7 @@ mod tests {
                 "--json",
                 "connect",
                 "--relay",
-                "198.51.100.10:51820",
+                "se-got-wg-001",
                 "--wait",
             ],
             &["burrow", "--json", "disconnect", "--wait"],
@@ -2457,7 +3267,8 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
-                "location:::198.51.100.10:51820".to_owned(),
+                "list_relays".to_owned(),
+                "location:se:got:se-got-wg-001".to_owned(),
                 "mesh:true".to_owned(),
                 "start:0:false".to_owned(),
                 "stop".to_owned(),
@@ -2480,12 +3291,12 @@ mod tests {
     async fn exit_codes_cover_validation_policy_and_timeout_failures() {
         // Exit 2: invalid CLI arguments / client-side validation
         for argv in [
-            &["burrow", "connect", "--relay", "not-an-ip"][..],
+            &["burrow", "connect", "--relay", "not_a_relay"][..],
             &[
                 "burrow",
                 "connect",
                 "--relay",
-                "198.51.100.10:51820",
+                "se-got-wg-001",
                 "--location",
                 "se",
             ][..],
@@ -2610,5 +3421,42 @@ mod tests {
         assert!(!encoded_event.contains("tskey-auth-supersecret"));
         assert!(encoded_event.contains("[REDACTED]"));
         assert!(encoded_event.contains(r#""kind":"protection_blocked""#));
+    }
+
+    #[test]
+    fn account_number_parsing_and_file_reading() {
+        assert_eq!(
+            assert_ok(parse_account_number_text("1234 5678 9012 3456\n")),
+            "1234567890123456"
+        );
+        assert_eq!(
+            assert_ok(parse_account_number_text("1234-5678-9012-3456")),
+            "1234567890123456"
+        );
+        for bad in ["", "  \n", "12345", "1234abcd90123456"] {
+            assert!(parse_account_number_text(bad).is_err(), "{bad:?}");
+        }
+        let file = std::env::temp_dir().join(format!("burrow-acct-{}", std::process::id()));
+        assert_ok(std::fs::write(&file, "1111 2222 3333 4444\n"));
+        assert_eq!(
+            assert_ok(read_account_number(Some(&file))),
+            "1111222233334444"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[cfg(test)]
+mod bundle_file_tests {
+    use super::write_bundle;
+
+    #[test]
+    fn an_existing_file_is_never_overwritten() {
+        let path = std::env::temp_dir().join(format!("burrow-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(write_bundle(&path, b"first").is_ok());
+        assert!(write_bundle(&path, b"second").is_err());
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"first"[..]));
+        let _ = std::fs::remove_file(&path);
     }
 }

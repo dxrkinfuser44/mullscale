@@ -25,6 +25,8 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const PROFILES_FILE: &str = "profiles.json";
 /// Persisted split-tunnel rules (as drafts; re-validated on load).
 pub const RULES_FILE: &str = "split_tunnel.json";
+/// Persisted service-side device-share record (never holds an account number).
+pub const DEVICE_SHARE_FILE: &str = "device-share.json";
 
 /// Maximum size of a state document; larger files are treated as corrupt.
 const MAX_DOC_BYTES: u64 = 4 * 1024 * 1024;
@@ -98,6 +100,71 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), PersistError> {
     #[cfg(not(unix))]
     let _ = mode;
     Ok(())
+}
+
+/// Prepares the directory that will hold a listening socket. A directory the
+/// service creates gets 0755. An existing one is never chmodded (it may be
+/// shared, e.g. `/run` or `/tmp`); instead it must be owned by the service
+/// user and not writable by group or others, so nobody else can replace the
+/// socket.
+pub fn ensure_socket_parent(dir: &Path) -> Result<(), PersistError> {
+    // Follows symlinks on purpose: `/var/run` is one.
+    match fs::metadata(dir) {
+        Ok(m) if !m.is_dir() => Err(PersistError::UnsafeDir(dir.to_owned(), "not a directory")),
+        Ok(m) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.uid() != nix::unistd::geteuid().as_raw() {
+                    return Err(PersistError::UnsafeDir(
+                        dir.to_owned(),
+                        "not owned by the service user",
+                    ));
+                }
+                if m.mode() & 0o022 != 0 {
+                    return Err(PersistError::UnsafeDir(
+                        dir.to_owned(),
+                        "writable by group or others",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = m;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ensure_dir_mode(dir, 0o755),
+        Err(e) => Err(io_err("stat", dir)(e)),
+    }
+}
+
+/// Exclusive `flock` held for the life of the process; released by the kernel
+/// when it exits. The descriptor is close-on-exec, so daemons the service
+/// spawns do not keep it.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct InstanceLock(#[allow(dead_code)] nix::fcntl::Flock<File>);
+
+#[cfg(unix)]
+impl InstanceLock {
+    /// Takes the lock in `dir` (which must already exist and be ours).
+    /// Fails without blocking if another instance holds it.
+    pub fn acquire(dir: &Path) -> Result<Self, PersistError> {
+        use nix::fcntl::{Flock, FlockArg};
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = dir.join("burrow-service.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(io_err("open", &path))?;
+        Flock::lock(file, FlockArg::LockExclusiveNonblock)
+            .map(Self)
+            .map_err(|(_, e)| io_err("lock (is another burrow-service running?)", &path)(e.into()))
+    }
 }
 
 /// Atomically replaces `path` with `bytes` (mode 0600 on Unix).
@@ -218,6 +285,16 @@ impl Store {
             }
         }
     }
+
+    /// Removes `name` if it exists.
+    pub fn remove(&self, name: &'static str) -> Result<(), PersistError> {
+        let path = self.dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err("remove", &path)(e)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +344,35 @@ mod tests {
             let m = fs::metadata(&d).unwrap();
             assert_eq!(m.permissions().mode() & 0o777, 0o700);
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_instance_is_refused() {
+        let d = tempdir("lock");
+        ensure_private_dir(&d).unwrap();
+        let first = InstanceLock::acquire(&d).unwrap();
+        assert!(InstanceLock::acquire(&d).is_err());
+        drop(first);
+        InstanceLock::acquire(&d).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_is_never_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let d = tempdir("parent");
+        ensure_socket_parent(&d).unwrap();
+        assert_eq!(mode(&d), 0o755);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_socket_parent(&d).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(ensure_socket_parent(&d).is_err());
+        assert_eq!(mode(&d), 0o1777);
         let _ = fs::remove_dir_all(&d);
     }
 

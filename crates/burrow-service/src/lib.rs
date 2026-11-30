@@ -15,6 +15,8 @@
 //! * [`tailscale`] — tailscaled supervisor and LocalAPI client.
 //! * [`policy`] — mode → mesh policy, and verification against live state.
 //! * [`server`] — the `burrow.v1` gRPC service, ACLs and the Unix listener.
+//! * [`harness`] — `burrow.v1` over separately installed apps (control only,
+//!   no protection guarantee).
 //! * [`network`] — SSID / uplink observation.
 //! * [`config`], [`persist`], [`settings`] — flags, state files.
 //!
@@ -24,7 +26,9 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod detect;
 pub mod driver;
+pub mod harness;
 pub mod mullvad;
 pub mod network;
 pub mod persist;
@@ -32,6 +36,7 @@ pub mod policy;
 pub mod process;
 pub mod server;
 pub mod settings;
+pub mod share;
 pub mod tailscale;
 
 #[cfg(target_os = "linux")]

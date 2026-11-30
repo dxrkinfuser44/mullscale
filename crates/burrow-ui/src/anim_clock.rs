@@ -8,11 +8,38 @@
 //! Nothing requests per-display-refresh animation frames.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Timers fire a little late rather than early: the slack keeps a wakeup
 /// from landing just before its grid point and redrawing the old frame.
 const TIMER_SLACK: Duration = Duration::from_millis(2);
+
+/// Ambient animation stops after this long without keyboard or mouse input.
+pub const IDLE_PAUSE_SECS: f64 = 30.0;
+
+/// Milliseconds after the epoch of the last input (app start counts as one).
+static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Record keyboard or mouse input. Returns `true` when the animations were
+/// paused, so the caller must refresh the window to restart them.
+pub fn note_input() -> bool {
+    let now = secs();
+    let last = LAST_INPUT_MS.swap((now * 1000.0) as u64, Ordering::Relaxed);
+    is_idle_at(now, last as f64 / 1000.0)
+}
+
+/// Whether ambient animation should be paused for lack of input.
+pub fn is_idle() -> bool {
+    is_idle_at(
+        secs(),
+        LAST_INPUT_MS.load(Ordering::Relaxed) as f64 / 1000.0,
+    )
+}
+
+fn is_idle_at(now_secs: f64, last_input_secs: f64) -> bool {
+    now_secs - last_input_secs >= IDLE_PAUSE_SECS
+}
 
 fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -62,6 +89,13 @@ mod tests {
         assert!((d.as_secs_f64() - (0.115 + 0.002)).abs() < 1e-6);
         assert_eq!(frame_index_at(1.124, 8.0), 8);
         assert_eq!(frame_index_at(1.126, 8.0), 9);
+    }
+
+    #[test]
+    fn idle_only_after_the_pause_window() {
+        assert!(!is_idle_at(29.9, 0.0));
+        assert!(is_idle_at(30.0, 0.0));
+        assert!(!is_idle_at(100.0, 99.0));
     }
 
     #[test]

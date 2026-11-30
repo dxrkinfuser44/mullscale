@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use burrow_core::profile::{Obfuscation, ProtocolSettings};
+use burrow_core::redact::SecretString;
 use burrow_proto::v1;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
@@ -17,8 +18,15 @@ use super::mesh_ext::{
     GET_MESH_INTEGRATION_STATUS_PATH, MeshIntegrationSettings, MeshIntegrationStatus,
     SET_MESH_INTEGRATION_PATH,
 };
+use super::share_ext::{
+    DaemonShareStatus, DeviceShareConfirmMsg, DeviceShareExportMsg, DeviceShareExportRequestMsg,
+    DeviceShareImportRequestMsg, DeviceShareLeaveRequestMsg, DeviceShareStatusMsg,
+    EXPORT_DEVICE_SHARE_PATH, GET_DEVICE_SHARE_STATUS_PATH, IMPORT_DEVICE_SHARE_PATH,
+    LEAVE_DEVICE_SHARE_PATH, TAKEOVER_DEVICE_SHARE_PATH, vault_to_msg,
+};
 use super::{
-    BoxFut, BoxStream, DaemonEvent, DaemonSettings, MeshConfig, MeshStatus, MullvadControl,
+    AccountDeviceInfo, AccountDeviceState, BoxFut, BoxStream, DaemonEvent, DaemonSettings,
+    DaemonShareExportReq, DaemonShareImportReq, MeshConfig, MeshStatus, MullvadControl,
     MullvadError, RelayLocation, TunnelInfo, TunnelKind, bounded,
 };
 
@@ -134,10 +142,31 @@ fn connect_lazy(socket: &Path) -> Result<Channel, MullvadError> {
     Ok(channel)
 }
 
-#[cfg(not(unix))]
+/// Windows: the daemon's named pipe. Every (re)connection checks that a
+/// privileged process serves it, so an unprivileged program cannot stand in
+/// for a stopped daemon.
+#[cfg(windows)]
+fn connect_lazy(socket: &Path) -> Result<Channel, MullvadError> {
+    use hyper_util::rt::TokioIo;
+    use tonic::transport::{Endpoint, Uri};
+
+    let name = socket
+        .to_str()
+        .ok_or_else(|| MullvadError::Unavailable("pipe path is not valid UTF-8".into()))?
+        .to_owned();
+    let ep =
+        Endpoint::from_static("http://burrow-vpnd.invalid").connect_timeout(Duration::from_secs(5));
+    let channel = ep.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+        let name = name.clone();
+        async move { burrow_winsys::open_pipe_verified(&name).map(TokioIo::new) }
+    }));
+    Ok(channel)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn connect_lazy(_socket: &Path) -> Result<Channel, MullvadError> {
     Err(MullvadError::Unavailable(
-        "Unix-socket daemon IPC is only supported on Linux".into(),
+        "daemon IPC is not supported on this platform".into(),
     ))
 }
 
@@ -313,6 +342,13 @@ fn obfuscation_to_proto(o: Obfuscation) -> proto::obfuscation_settings::Selected
 }
 
 impl MullvadControl for GrpcMullvad {
+    fn daemon_version(&self) -> BoxFut<'_, Result<String, MullvadError>> {
+        Box::pin(async move {
+            let v = Self::call("GetCurrentVersion", self.client().get_current_version(())).await?;
+            Ok(bounded(&v, 64))
+        })
+    }
+
     fn tunnel_state(&self) -> BoxFut<'_, Result<TunnelInfo, MullvadError>> {
         Box::pin(async move {
             let ts = Self::call("GetTunnelState", self.client().get_tunnel_state(())).await?;
@@ -472,6 +508,158 @@ impl MullvadControl for GrpcMullvad {
                 )
                 .await?;
             st.to_status()
+        })
+    }
+
+    fn login_account(&self, account_number: SecretString) -> BoxFut<'_, Result<(), MullvadError>> {
+        Box::pin(async move {
+            Self::call(
+                "LoginAccount",
+                self.client()
+                    .login_account(account_number.expose_secret().clone()),
+            )
+            .await
+        })
+    }
+
+    fn logout_account(&self) -> BoxFut<'_, Result<(), MullvadError>> {
+        Box::pin(async move {
+            Self::call(
+                "LogoutAccount",
+                self.client().logout_account("burrow".to_owned()),
+            )
+            .await
+        })
+    }
+
+    fn account_status(&self) -> BoxFut<'_, Result<AccountDeviceInfo, MullvadError>> {
+        Box::pin(async move {
+            let ds = Self::call("GetDevice", self.client().get_device(())).await?;
+            let raw_state = proto::device_state::State::try_from(ds.state)
+                .map_err(|_| MullvadError::Protocol("unknown device state".into()))?;
+            let state = match raw_state {
+                proto::device_state::State::LoggedIn => AccountDeviceState::LoggedIn,
+                proto::device_state::State::LoggedOut => AccountDeviceState::LoggedOut,
+                proto::device_state::State::Revoked => AccountDeviceState::Revoked,
+            };
+            let (device_name, device_id, account_number) = match ds.device {
+                Some(ad) => {
+                    let (name, id) = match ad.device {
+                        Some(d) => (bounded(&d.name, 128), bounded(&d.id, 128)),
+                        None if state == AccountDeviceState::LoggedIn => {
+                            return Err(MullvadError::Protocol(
+                                "missing device in LoggedIn state".into(),
+                            ));
+                        }
+                        None => (String::new(), String::new()),
+                    };
+                    (name, id, SecretString::new(ad.account_number))
+                }
+                None if state == AccountDeviceState::LoggedIn => {
+                    return Err(MullvadError::Protocol(
+                        "missing account_and_device in LoggedIn state".into(),
+                    ));
+                }
+                None => (String::new(), String::new(), SecretString::default()),
+            };
+
+            let expiry_unix_secs = if state == AccountDeviceState::LoggedIn
+                && !account_number.expose_secret().is_empty()
+            {
+                Self::call(
+                    "GetAccountData",
+                    self.client()
+                        .get_account_data(account_number.expose_secret().clone()),
+                )
+                .await
+                .ok()
+                .and_then(|ad| ad.expiry.map(|ts| ts.seconds))
+            } else {
+                None
+            };
+
+            Ok(AccountDeviceInfo {
+                state,
+                device_name,
+                device_id,
+                expiry_unix_secs,
+            })
+        })
+    }
+
+    fn device_share_status(&self) -> BoxFut<'_, Result<DaemonShareStatus, MullvadError>> {
+        Box::pin(async move {
+            let msg: DeviceShareStatusMsg = self
+                .raw_unary("GetDeviceShareStatus", GET_DEVICE_SHARE_STATUS_PATH, ())
+                .await?;
+            msg.into_status()
+        })
+    }
+
+    fn export_device_share(
+        &self,
+        req: DaemonShareExportReq,
+    ) -> BoxFut<'_, Result<Vec<u8>, MullvadError>> {
+        Box::pin(async move {
+            let msg = DeviceShareExportRequestMsg {
+                passphrase: req.passphrase.expose_secret().clone(),
+                vault: req.vault.as_ref().map(vault_to_msg),
+                ttl: Some(prost_types::Duration {
+                    seconds: i64::try_from(req.ttl_secs).unwrap_or(i64::MAX),
+                    nanos: 0,
+                }),
+            };
+            let resp: DeviceShareExportMsg = self
+                .raw_unary("ExportDeviceShare", EXPORT_DEVICE_SHARE_PATH, msg)
+                .await?;
+            Ok(resp.bundle)
+        })
+    }
+
+    fn import_device_share(
+        &self,
+        req: DaemonShareImportReq,
+    ) -> BoxFut<'_, Result<DaemonShareStatus, MullvadError>> {
+        Box::pin(async move {
+            let msg = DeviceShareImportRequestMsg {
+                bundle: req.bundle,
+                passphrase: req.passphrase.expose_secret().clone(),
+                account_number: req.account_number.map(|a| a.into_inner()),
+                dry_run: req.dry_run,
+                confirm_remove_current_device: req.confirm_remove_current_device,
+            };
+            let resp: DeviceShareStatusMsg = self
+                .raw_unary("ImportDeviceShare", IMPORT_DEVICE_SHARE_PATH, msg)
+                .await?;
+            resp.into_status()
+        })
+    }
+
+    fn takeover_device_share(
+        &self,
+        expected_device_id: String,
+    ) -> BoxFut<'_, Result<DaemonShareStatus, MullvadError>> {
+        Box::pin(async move {
+            let msg = DeviceShareConfirmMsg { expected_device_id };
+            let resp: DeviceShareStatusMsg = self
+                .raw_unary("TakeoverDeviceShare", TAKEOVER_DEVICE_SHARE_PATH, msg)
+                .await?;
+            resp.into_status()
+        })
+    }
+
+    fn leave_device_share(
+        &self,
+        remove_device_from_account: bool,
+        expected_device_id: String,
+    ) -> BoxFut<'_, Result<(), MullvadError>> {
+        Box::pin(async move {
+            let msg = DeviceShareLeaveRequestMsg {
+                remove_device_from_account,
+                expected_device_id,
+            };
+            self.raw_unary::<_, ()>("LeaveDeviceShare", LEAVE_DEVICE_SHARE_PATH, msg)
+                .await
         })
     }
 }

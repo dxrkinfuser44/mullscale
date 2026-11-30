@@ -63,6 +63,15 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# A git dependency must name an exact revision, never a branch or tag.
+required-git-spec = "rev"
 # Pinned git sources (e.g. GPUI at an exact Zed revision) must be added here
-# explicitly by the crate that needs them.
-allow-git = []
+# explicitly, spelled as in Cargo.lock. No organisation-wide allowance.
+allow-git = [
+    "https://github.com/zed-industries/zed",
+    "https://github.com/zed-industries/xim-rs.git",
+    "https://github.com/zed-industries/async-tar",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/reqwest.git",
+    "https://github.com/zed-industries/scap",
+]

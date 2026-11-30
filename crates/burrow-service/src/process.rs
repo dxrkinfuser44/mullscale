@@ -19,14 +19,13 @@ mod unix {
     use burrow_core::redact::Redactor;
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
-    use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+    use tokio::io::{AsyncRead, BufReader};
     use tokio::process::{Child, Command};
+
+    use super::{LogLine, read_capped_line, render_line};
 
     /// Fixed PATH for children (never inherited).
     pub const CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    /// Longest child log line forwarded.
-    const MAX_LOG_LINE: usize = 1024;
-
     /// Spawns `bin args` with exactly `env` (+ PATH).
     pub fn spawn(
         tag: &'static str,
@@ -57,24 +56,130 @@ mod unix {
 
     async fn forward_lines<R: AsyncRead + Unpin>(tag: &'static str, r: R) {
         let redactor = Redactor::for_logs();
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let line = crate::mullvad::bounded(&line, MAX_LOG_LINE);
-            tracing::debug!(target: "burrow_service::child", child = tag, "{}", redactor.redact(&line).text);
+        let mut reader = BufReader::new(r);
+        let mut buf = Vec::new();
+        while let Ok(Some(line)) = read_capped_line(&mut reader, &mut buf).await {
+            let text = match line {
+                LogLine::Complete => render_line(&redactor, &buf),
+                LogLine::Oversized => "[oversized line dropped]".to_owned(),
+            };
+            tracing::debug!(target: "burrow_service::child", child = tag, "{text}");
         }
     }
 
-    /// SIGTERM, wait up to `grace`, then SIGKILL. Returns once the child has
-    /// been reaped.
-    pub async fn terminate(child: &mut Child, grace: Duration) {
+    /// SIGTERM, wait up to `grace`, then SIGKILL. Returns `true` only if the
+    /// child is confirmed reaped.
+    pub async fn terminate(child: &mut Child, grace: Duration) -> bool {
         if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
             let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
-            if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-                return;
+            if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
+                return status.is_ok();
             }
         }
-        let _ = child.kill().await;
+        // `kill` sends SIGKILL and waits; a process stuck in the kernel must
+        // not hang the caller.
+        matches!(tokio::time::timeout(grace, child.kill()).await, Ok(Ok(())))
+            || matches!(child.try_wait(), Ok(Some(_)))
     }
+
+    /// What is at a Unix socket path.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SocketState {
+        /// Nothing there.
+        Absent,
+        /// A socket file nobody listens on: safe to remove.
+        Stale,
+        /// A server answers (or may answer): never remove.
+        Live,
+        /// Something that is not a socket.
+        NotASocket,
+    }
+
+    /// Probes `path` by connecting to it. An error means the state could not
+    /// be determined; callers must then leave the path alone.
+    pub async fn probe_socket(path: &Path) -> std::io::Result<SocketState> {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.file_type().is_socket() => return Ok(SocketState::NotASocket),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SocketState::Absent),
+            Err(e) => return Err(e),
+        }
+        let connect = tokio::net::UnixStream::connect(path);
+        match tokio::time::timeout(Duration::from_secs(2), connect).await {
+            // A server that is too busy to accept still owns the socket.
+            Ok(Ok(_)) | Err(_) => Ok(SocketState::Live),
+            Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => Ok(SocketState::Live),
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Ok(SocketState::Stale),
+            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => Ok(SocketState::Absent),
+            Ok(Err(e)) => Err(e),
+        }
+    }
+}
+
+/// Longest child log line forwarded (after redaction).
+#[cfg(any(unix, test))]
+const MAX_LOG_LINE: usize = 1024;
+/// Most bytes buffered for one child line; longer lines are dropped whole, so
+/// a secret is never cut before the redactor sees it.
+#[cfg(any(unix, test))]
+const MAX_LINE_READ: usize = 64 * 1024;
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLine {
+    /// The buffer holds the whole line.
+    Complete,
+    /// The line exceeded [`MAX_LINE_READ`] and was discarded.
+    Oversized,
+}
+
+/// Reads one line into `buf` (without the newline), never buffering more than
+/// [`MAX_LINE_READ`] bytes. `None` at end of stream.
+#[cfg(any(unix, test))]
+async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<LogLine>> {
+    use tokio::io::AsyncBufReadExt;
+    buf.clear();
+    let mut oversized = false;
+    let mut any = false;
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        any = true;
+        let newline = chunk.iter().position(|b| *b == b'\n');
+        let part = &chunk[..newline.unwrap_or(chunk.len())];
+        if !oversized && buf.len() + part.len() <= MAX_LINE_READ {
+            buf.extend_from_slice(part);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        let used = newline.map_or(chunk.len(), |i| i + 1);
+        r.consume(used);
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(match (any, oversized) {
+        (false, _) => None,
+        (true, true) => Some(LogLine::Oversized),
+        (true, false) => Some(LogLine::Complete),
+    })
+}
+
+/// Redacts the whole line, then truncates. The order matters: truncating
+/// first would cut a secret so that the patterns no longer match it.
+#[cfg(any(unix, test))]
+fn render_line(redactor: &burrow_core::redact::Redactor, line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line);
+    let redacted = redactor.redact(line.trim_end_matches('\r')).text;
+    crate::mullvad::bounded(&redacted, MAX_LOG_LINE)
 }
 
 /// Exponential backoff state for restarts.
@@ -122,6 +227,43 @@ impl Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burrow_core::redact::Redactor;
+
+    #[test]
+    fn secret_straddling_the_limit_is_redacted_before_truncation() {
+        let key = format!("{}=", "A".repeat(43));
+        for lead in [MAX_LOG_LINE - 2, MAX_LOG_LINE - 20, MAX_LOG_LINE - 42] {
+            let line = format!("{} {key} tail", "x".repeat(lead));
+            let out = render_line(&Redactor::for_logs(), line.as_bytes());
+            assert!(!out.contains("AAAA"), "leaked at {lead}: {out}");
+            assert!(out.len() <= MAX_LOG_LINE + '…'.len_utf8());
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_is_capped_per_line() {
+        let mut input = vec![b'a'; MAX_LINE_READ + 1];
+        input.extend_from_slice(b"\nshort\n");
+        input.extend(vec![b'b'; MAX_LINE_READ]);
+        input.extend_from_slice(b"\n\xff\nlast");
+        let mut r = tokio::io::BufReader::with_capacity(512, input.as_slice());
+        let mut buf = Vec::new();
+        let mut seen = Vec::new();
+        while let Some(line) = read_capped_line(&mut r, &mut buf).await.expect("read") {
+            seen.push((line, buf.len()));
+        }
+        // Invalid UTF-8 does not end the stream.
+        assert_eq!(
+            seen,
+            [
+                (LogLine::Oversized, 0),
+                (LogLine::Complete, 5),
+                (LogLine::Complete, MAX_LINE_READ),
+                (LogLine::Complete, 1),
+                (LogLine::Complete, 4),
+            ]
+        );
+    }
 
     #[test]
     fn backoff_grows_and_resets() {

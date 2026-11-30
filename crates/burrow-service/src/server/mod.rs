@@ -10,11 +10,15 @@ pub mod acl;
 pub mod listener;
 #[cfg(windows)]
 pub mod pipe;
+pub mod quota;
 
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use burrow_core::device_share::VaultLocator;
+use burrow_core::device_share::bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_TTL_SECS};
+use burrow_core::device_share::state::ShareState;
 use burrow_core::mode::RoutingMode;
 use burrow_core::orchestrator::Phase;
 use burrow_core::profile::ProfileId;
@@ -30,19 +34,27 @@ use burrow_proto::convert::{
 };
 use burrow_proto::v1;
 use burrow_proto::v1::burrow_server::Burrow;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::driver::{Command, CommandError, DriverHandle, Published, Reply, SettingsPatch};
-use crate::mullvad::{MullvadControl, RelayLocation};
+use crate::mullvad::share_ext::DaemonShareStatus;
+use crate::mullvad::{
+    AccountDeviceInfo, AccountDeviceState, DaemonShareExportReq, DaemonShareImportReq,
+    MullvadControl, MullvadError, RelayLocation,
+};
+use crate::persist::Store;
+use crate::share::{
+    ServiceShareRecord, ShareRecordPresence, load_share_record, read_local_smbios_factors,
+    remove_share_record, save_share_record, share_guidance,
+};
 use crate::tailscale::{self, LocalApi, UpOptions};
 use acl::{Role, RpcClass, authorize};
 
 /// Maximum request size accepted by the server.
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
-/// Maximum concurrent streaming subscriptions.
-pub const MAX_SUBSCRIPTIONS: usize = 32;
+pub use quota::MAX_SUBSCRIPTIONS;
 /// Upper bound for a driver command.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum auth-key length.
@@ -67,7 +79,8 @@ pub struct BurrowService {
     mullvad: Arc<dyn MullvadControl>,
     localapi: Arc<dyn LocalApi>,
     protected: ProtectedComponents,
-    subscriptions: Arc<Semaphore>,
+    store: Store,
+    subscriptions: quota::Quota,
 }
 
 impl std::fmt::Debug for BurrowService {
@@ -83,13 +96,15 @@ impl BurrowService {
         mullvad: Arc<dyn MullvadControl>,
         localapi: Arc<dyn LocalApi>,
         protected: ProtectedComponents,
+        store: Store,
     ) -> Self {
         Self {
             driver,
             mullvad,
             localapi,
             protected,
-            subscriptions: Arc::new(Semaphore::new(MAX_SUBSCRIPTIONS)),
+            store,
+            subscriptions: quota::Quota::default(),
         }
     }
 
@@ -109,13 +124,35 @@ impl BurrowService {
         }
     }
 
+    fn subscribe_slot(&self, peer: &acl::Peer) -> Result<quota::Slot, Status> {
+        self.subscriptions
+            .acquire(peer.uid, peer.role)
+            .map_err(|why| match why {
+                quota::Refused::PeerLimit => {
+                    Status::resource_exhausted("too many subscriptions for this user")
+                }
+                quota::Refused::Full => Status::resource_exhausted("too many subscriptions"),
+            })
+    }
+
     fn state(&self) -> v1::State {
         self.driver.published().state.clone()
     }
 
+    fn state_for_role(&self, role: Role) -> v1::State {
+        let mut state = self.state();
+        redact_state_for_role(&mut state, role);
+        state
+    }
+
     async fn tailnet_status(&self, role: Role) -> v1::TailnetStatus {
         let p = self.driver.published();
-        let summary = p.state.tailnet.clone();
+        let mut summary = p.state.tailnet.clone();
+        if role == Role::ReadOnly
+            && let Some(summary) = summary.as_mut()
+        {
+            redact_tailnet_summary(summary);
+        }
         if !p
             .state
             .tailnet
@@ -127,8 +164,19 @@ impl BurrowService {
                 ..Default::default()
             };
         }
-        let status = self.localapi.status().await.ok();
-        let prefs = self.localapi.prefs().await.ok().unwrap_or_default();
+        // The status is only read for the login URL, which is for operators:
+        // other roles skip that LocalAPI call. The two calls are independent.
+        let (status, prefs) = tokio::join!(
+            async {
+                if role == Role::Operator {
+                    self.localapi.status().await.ok()
+                } else {
+                    None
+                }
+            },
+            self.localapi.prefs()
+        );
+        let prefs = prefs.ok().unwrap_or_default();
         v1::TailnetStatus {
             summary,
             // The login URL can enrol this node into whichever account
@@ -144,8 +192,62 @@ impl BurrowService {
             magic_dns: prefs.corp_dns,
             shields_up: prefs.shields_up,
             accept_routes: prefs.route_all,
-            advertised_routes: prefs.advertise_routes,
+            advertised_routes: if role == Role::Operator {
+                prefs.advertise_routes
+            } else {
+                Vec::new()
+            },
         }
+    }
+}
+
+fn redact_tailnet_summary(summary: &mut v1::TailnetSummary) {
+    summary.tailnet_name.clear();
+    summary.self_hostname.clear();
+    summary.self_addresses.clear();
+    summary.exit_node_id.clear();
+}
+
+fn redact_state_for_role(state: &mut v1::State, role: Role) {
+    if role == Role::Operator {
+        return;
+    }
+    for notice in &mut state.notices {
+        redact_notice_for_role(notice, role);
+    }
+    if let Some(summary) = state.tailnet.as_mut() {
+        redact_tailnet_summary(summary);
+    }
+    if let Some(profile) = state.active_profile.as_mut() {
+        profile.profile_id.clear();
+        profile.profile_name.clear();
+    }
+}
+
+fn redact_notice_for_role(notice: &mut v1::Notice, role: Role) {
+    if role != Role::Operator {
+        notice.message = "Details are hidden from read-only clients.".into();
+    }
+}
+
+fn redact_event_for_role(event: &mut v1::Event, role: Role) {
+    if role == Role::Operator {
+        return;
+    }
+    match event.kind.as_mut() {
+        Some(v1::event::Kind::StateChanged(state)) => {
+            if let Some(state) = state.state.as_mut() {
+                redact_state_for_role(state, role);
+            }
+        }
+        Some(v1::event::Kind::ProfileApplied(profile)) => {
+            if let Some(profile) = profile.profile.as_mut() {
+                profile.profile_id.clear();
+                profile.profile_name.clear();
+            }
+        }
+        Some(v1::event::Kind::Notice(notice)) => redact_notice_for_role(notice, role),
+        _ => {}
     }
 }
 
@@ -233,7 +335,7 @@ pub fn settings_patch(req: &v1::UpdateSettingsRequest) -> Result<SettingsPatch, 
     Ok(patch)
 }
 
-fn peer_to_proto(p: &tailscale::Peer) -> v1::TailnetPeer {
+pub(crate) fn peer_to_proto(p: &tailscale::Peer) -> v1::TailnetPeer {
     v1::TailnetPeer {
         id: p.id.clone(),
         hostname: p.hostname.clone(),
@@ -271,8 +373,8 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::GetStateRequest>,
     ) -> Result<Response<v1::State>, Status> {
-        authorize(&request, RpcClass::Read)?;
-        Ok(Response::new(self.state()))
+        let peer = authorize(&request, RpcClass::Read)?;
+        Ok(Response::new(self.state_for_role(peer.role)))
     }
 
     type SubscribeStateStream = Stream<v1::State>;
@@ -281,19 +383,19 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::SubscribeStateRequest>,
     ) -> Result<Response<Self::SubscribeStateStream>, Status> {
-        authorize(&request, RpcClass::Read)?;
-        let permit = Arc::clone(&self.subscriptions)
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("too many subscriptions"))?;
+        let peer = authorize(&request, RpcClass::Read)?;
+        let permit = self.subscribe_slot(&peer)?;
         let mut watch = self.driver.watch();
         let (tx, rx) = mpsc::channel(16);
+        let role = peer.role;
         tokio::spawn(async move {
             let _permit = permit;
             let mut last = 0u64;
             loop {
-                let state = watch.borrow_and_update().state.clone();
+                let mut state = watch.borrow_and_update().state.clone();
                 if state.revision != last {
                     last = state.revision;
+                    redact_state_for_role(&mut state, role);
                     if tx.send(Ok(state)).await.is_err() {
                         return;
                     }
@@ -313,18 +415,20 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::SubscribeEventsRequest>,
     ) -> Result<Response<Self::SubscribeEventsStream>, Status> {
-        authorize(&request, RpcClass::Read)?;
-        let permit = Arc::clone(&self.subscriptions)
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("too many subscriptions"))?;
+        let peer = authorize(&request, RpcClass::Read)?;
+        let permit = self.subscribe_slot(&peer)?;
         let mut events = self.driver.subscribe_events();
         let (tx, rx) = mpsc::channel(64);
+        let role = peer.role;
         tokio::spawn(async move {
             let _permit = permit;
             loop {
                 tokio::select! {
                     r = events.recv() => match r {
-                        Ok(ev) => if tx.send(Ok(ev)).await.is_err() { return },
+                        Ok(mut ev) => {
+                            redact_event_for_role(&mut ev, role);
+                            if tx.send(Ok(ev)).await.is_err() { return }
+                        },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::debug!(skipped = n, "event subscriber lagged");
                         }
@@ -513,7 +617,7 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::ListTailnetPeersRequest>,
     ) -> Result<Response<v1::ListTailnetPeersResponse>, Status> {
-        authorize(&request, RpcClass::Read)?;
+        authorize(&request, RpcClass::Sensitive)?;
         let running = self
             .driver
             .published()
@@ -602,7 +706,7 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::ListNetworkProfilesRequest>,
     ) -> Result<Response<v1::ListNetworkProfilesResponse>, Status> {
-        authorize(&request, RpcClass::Read)?;
+        authorize(&request, RpcClass::Sensitive)?;
         let p = self.driver.published();
         Ok(Response::new(v1::ListNetworkProfilesResponse {
             profiles: p.profiles.iter().map(network_profile_to_proto).collect(),
@@ -658,7 +762,7 @@ impl Burrow for BurrowService {
         &self,
         request: Request<v1::ListSplitTunnelRulesRequest>,
     ) -> Result<Response<v1::ListSplitTunnelRulesResponse>, Status> {
-        authorize(&request, RpcClass::Read)?;
+        authorize(&request, RpcClass::Sensitive)?;
         let p = self.driver.published();
         Ok(Response::new(v1::ListSplitTunnelRulesResponse {
             rules: p
@@ -840,6 +944,419 @@ impl Burrow for BurrowService {
             redactions: u32::try_from(redacted.redactions).unwrap_or(u32::MAX),
         }))
     }
+
+    async fn login_account(
+        &self,
+        request: Request<v1::LoginAccountRequest>,
+    ) -> Result<Response<v1::AccountStatus>, Status> {
+        authorize(&request, RpcClass::Mutate)?;
+        match load_share_record(&self.store) {
+            ShareRecordPresence::Missing => {}
+            ShareRecordPresence::Present(_) | ShareRecordPresence::Corrupt(_) => {
+                return Err(Status::failed_precondition(
+                    "cannot log in while a device share record exists; run `burrow device share leave` first",
+                ));
+            }
+        }
+        let account_number = normalize_account_number(&request.get_ref().account_number)?;
+        let sent = account_number.clone();
+        self.mullvad
+            .login_account(account_number)
+            .await
+            .map_err(|e| without_secrets(mullvad_status(e), &[sent.expose_secret()]))?;
+        let info = self
+            .mullvad
+            .account_status()
+            .await
+            .map_err(mullvad_status)?;
+        Ok(Response::new(account_info_to_proto(info)))
+    }
+
+    async fn logout_account(
+        &self,
+        request: Request<v1::LogoutAccountRequest>,
+    ) -> Result<Response<v1::LogoutAccountResponse>, Status> {
+        authorize(&request, RpcClass::Mutate)?;
+        match load_share_record(&self.store) {
+            ShareRecordPresence::Missing => {}
+            ShareRecordPresence::Present(_) | ShareRecordPresence::Corrupt(_) => {
+                return Err(Status::failed_precondition(
+                    "cannot log out while a device share record exists; run `burrow device share leave` first",
+                ));
+            }
+        }
+        self.mullvad
+            .logout_account()
+            .await
+            .map_err(mullvad_status)?;
+        Ok(Response::new(v1::LogoutAccountResponse {}))
+    }
+
+    async fn get_account_status(
+        &self,
+        request: Request<v1::GetAccountStatusRequest>,
+    ) -> Result<Response<v1::AccountStatus>, Status> {
+        authorize(&request, RpcClass::Sensitive)?;
+        let info = self
+            .mullvad
+            .account_status()
+            .await
+            .map_err(mullvad_status)?;
+        Ok(Response::new(account_info_to_proto(info)))
+    }
+
+    async fn get_device_share_status(
+        &self,
+        request: Request<v1::GetDeviceShareStatusRequest>,
+    ) -> Result<Response<v1::DeviceShareStatus>, Status> {
+        let peer = authorize(&request, RpcClass::Read)?;
+        let local = load_share_record(&self.store);
+        if let ShareRecordPresence::Corrupt(_) = local {
+            return Ok(Response::new(v1::DeviceShareStatus {
+                state: v1::DeviceShareState::Corrupt.into(),
+                device_name: String::new(),
+                device_id: String::new(),
+                key_generation: 0,
+                bound_factors: Vec::new(),
+                guidance: share_guidance(ShareState::Corrupt).to_owned(),
+            }));
+        }
+        match self.mullvad.device_share_status().await {
+            Ok(st) => {
+                // If the local service has a share record but the daemon says NotShared,
+                // fail closed as Corrupt (crash or mismatch between records).
+                if st.state == ShareState::NotShared
+                    && matches!(local, ShareRecordPresence::Present(_))
+                {
+                    return Ok(Response::new(v1::DeviceShareStatus {
+                        state: v1::DeviceShareState::Corrupt.into(),
+                        device_name: String::new(),
+                        device_id: String::new(),
+                        key_generation: 0,
+                        bound_factors: Vec::new(),
+                        guidance: share_guidance(ShareState::Corrupt).to_owned(),
+                    }));
+                }
+                Ok(Response::new(share_status_to_proto(st, peer.role)))
+            }
+            Err(MullvadError::Unsupported(_)) => {
+                if let ShareRecordPresence::Present(rec) = local {
+                    Ok(Response::new(v1::DeviceShareStatus {
+                        state: v1::DeviceShareState::Corrupt.into(),
+                        device_name: if peer.role == Role::Operator {
+                            rec.device_name
+                        } else {
+                            String::new()
+                        },
+                        device_id: if peer.role == Role::Operator {
+                            rec.device_id
+                        } else {
+                            String::new()
+                        },
+                        key_generation: rec.key_generation,
+                        bound_factors: rec.bound_factors,
+                        guidance: "daemon does not support device sharing (blocked)".to_owned(),
+                    }))
+                } else {
+                    Err(Status::unimplemented(
+                        "daemon does not support device sharing",
+                    ))
+                }
+            }
+            Err(e) => Err(mullvad_status(e)),
+        }
+    }
+
+    async fn export_device_share(
+        &self,
+        request: Request<v1::ExportDeviceShareRequest>,
+    ) -> Result<Response<v1::ExportDeviceShareResponse>, Status> {
+        authorize(&request, RpcClass::Mutate)?;
+        require_smbios_factors()?;
+        let req = request.get_ref();
+        let passphrase = burrow_core::device_share::generate_share_passphrase()
+            .map_err(|e| Status::internal(format!("failed to generate share passphrase: {e}")))?;
+        let ttl_secs = if req.ttl_seconds == 0 {
+            u64::try_from(MAX_BUNDLE_TTL_SECS).unwrap_or(86_400)
+        } else if req.ttl_seconds <= u64::try_from(MAX_BUNDLE_TTL_SECS).unwrap_or(86_400) {
+            req.ttl_seconds
+        } else {
+            return Err(Status::invalid_argument(
+                "ttl_seconds must not exceed 86400 (24 hours)",
+            ));
+        };
+        let vault = req
+            .vault
+            .as_ref()
+            .filter(|v| !v.gpt_partuuid.is_empty() || !v.rel_path.is_empty())
+            .map(validate_vault_locator)
+            .transpose()?;
+
+        let sent = passphrase.clone();
+        let bundle = self
+            .mullvad
+            .export_device_share(DaemonShareExportReq {
+                passphrase,
+                vault,
+                ttl_secs,
+            })
+            .await
+            .map_err(|e| without_secrets(mullvad_status(e), &[sent.expose_secret()]))?;
+
+        let st = self
+            .mullvad
+            .device_share_status()
+            .await
+            .map_err(mullvad_status)?;
+        if st.state == ShareState::NotShared {
+            return Err(Status::failed_precondition(
+                "daemon did not activate the device share",
+            ));
+        }
+        save_share_record(&self.store, &ServiceShareRecord::from_daemon_status(&st))
+            .map_err(|e| Status::internal(format!("failed to persist share record: {e}")))?;
+
+        Ok(Response::new(v1::ExportDeviceShareResponse {
+            bundle,
+            passphrase: sent.expose_secret().to_owned(),
+        }))
+    }
+
+    async fn import_device_share(
+        &self,
+        request: Request<v1::ImportDeviceShareRequest>,
+    ) -> Result<Response<v1::DeviceShareStatus>, Status> {
+        let peer = authorize(&request, RpcClass::Mutate)?;
+        require_smbios_factors()?;
+        let req = request.get_ref();
+        if req.bundle.is_empty() || req.bundle.len() > MAX_BUNDLE_BYTES {
+            return Err(Status::invalid_argument(
+                "bundle is empty or exceeds maximum size",
+            ));
+        }
+        let passphrase = validate_passphrase(&req.passphrase)?;
+        let account_number = if req.account_number.is_empty() {
+            None
+        } else {
+            Some(normalize_account_number(&req.account_number)?)
+        };
+
+        let sent_passphrase = passphrase.clone();
+        let sent_account = account_number.clone().unwrap_or_default();
+        let st = self
+            .mullvad
+            .import_device_share(DaemonShareImportReq {
+                bundle: req.bundle.clone(),
+                passphrase,
+                account_number,
+                dry_run: req.dry_run,
+                confirm_remove_current_device: req.confirm_remove_current_device,
+            })
+            .await
+            .map_err(|e| {
+                without_secrets(
+                    mullvad_status(e),
+                    &[
+                        sent_passphrase.expose_secret(),
+                        sent_account.expose_secret(),
+                    ],
+                )
+            })?;
+
+        if !req.dry_run && st.state != ShareState::NotShared {
+            save_share_record(&self.store, &ServiceShareRecord::from_daemon_status(&st))
+                .map_err(|e| Status::internal(format!("failed to persist share record: {e}")))?;
+        }
+
+        Ok(Response::new(share_status_to_proto(st, peer.role)))
+    }
+
+    async fn takeover_device_share(
+        &self,
+        request: Request<v1::TakeoverDeviceShareRequest>,
+    ) -> Result<Response<v1::DeviceShareStatus>, Status> {
+        let peer = authorize(&request, RpcClass::Mutate)?;
+        require_smbios_factors()?;
+        let expected = request.get_ref().expected_device_id.trim();
+        if expected.is_empty() || expected.len() > 128 {
+            return Err(Status::invalid_argument("expected_device_id is required"));
+        }
+        let st = self
+            .mullvad
+            .takeover_device_share(expected.to_owned())
+            .await
+            .map_err(mullvad_status)?;
+        if st.state != ShareState::NotShared {
+            save_share_record(&self.store, &ServiceShareRecord::from_daemon_status(&st))
+                .map_err(|e| Status::internal(format!("failed to persist share record: {e}")))?;
+        }
+        Ok(Response::new(share_status_to_proto(st, peer.role)))
+    }
+
+    async fn leave_device_share(
+        &self,
+        request: Request<v1::LeaveDeviceShareRequest>,
+    ) -> Result<Response<v1::LeaveDeviceShareResponse>, Status> {
+        authorize(&request, RpcClass::Mutate)?;
+        let req = request.get_ref();
+        let expected = req.expected_device_id.trim();
+        if expected.is_empty() || expected.len() > 128 {
+            return Err(Status::invalid_argument("expected_device_id is required"));
+        }
+        if let ShareRecordPresence::Present(rec) = load_share_record(&self.store)
+            && !rec.device_id.is_empty()
+            && rec.device_id != expected
+        {
+            return Err(Status::failed_precondition(
+                "expected_device_id does not match the active share record",
+            ));
+        }
+
+        match self
+            .mullvad
+            .leave_device_share(req.remove_device_from_account, expected.to_owned())
+            .await
+        {
+            Ok(()) => {}
+            Err(MullvadError::Unsupported(_)) if !req.remove_device_from_account => {}
+            Err(e) => return Err(mullvad_status(e)),
+        }
+        remove_share_record(&self.store)
+            .map_err(|e| Status::internal(format!("failed to remove share record: {e}")))?;
+        Ok(Response::new(v1::LeaveDeviceShareResponse {}))
+    }
+}
+
+fn require_smbios_factors() -> Result<(), Status> {
+    read_local_smbios_factors().map(|_| ()).map_err(|e| {
+        Status::failed_precondition(format!(
+            "hardware identity unavailable for device sharing: {e}"
+        ))
+    })
+}
+
+fn validate_passphrase(raw: &str) -> Result<SecretString, Status> {
+    if raw.len() > 1024 {
+        return Err(Status::invalid_argument(
+            "share passphrase exceeds 1024 bytes",
+        ));
+    }
+    burrow_core::device_share::validate_share_passphrase(raw).map_err(|_| {
+        Status::invalid_argument(
+            "share passphrase must be a canonical 12-word English BIP-39 mnemonic",
+        )
+    })?;
+    Ok(SecretString::new(raw.to_owned()))
+}
+
+/// Removes secrets this request sent from an error coming back from the
+/// daemon. The pattern-based redactor only knows 16-digit account numbers and
+/// cannot know a passphrase.
+fn without_secrets(status: Status, secrets: &[&String]) -> Status {
+    let mut message = status.message().to_owned();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        message = message.replace(secret.as_str(), "[REDACTED]");
+    }
+    Status::new(status.code(), message)
+}
+
+/// The privileged daemon resolves `rel_path` below the vault volume, so it
+/// must not be able to leave it: plain components only, no root, drive,
+/// stream or parent references.
+fn validate_vault_locator(v: &v1::DeviceShareVaultLocator) -> Result<VaultLocator, Status> {
+    let partuuid_byte = |b: u8| b.is_ascii_hexdigit() || b == b'-';
+    if v.gpt_partuuid.is_empty()
+        || v.gpt_partuuid.len() > 64
+        || !v.gpt_partuuid.bytes().all(partuuid_byte)
+    {
+        return Err(Status::invalid_argument("invalid vault gpt_partuuid"));
+    }
+    let forbidden = |c: char| c.is_control() || matches!(c, '\\' | ':');
+    if v.rel_path.len() > 256
+        || v.rel_path.chars().any(forbidden)
+        || v.rel_path.split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Err(Status::invalid_argument("invalid vault rel_path"));
+    }
+    Ok(VaultLocator {
+        gpt_partuuid: v.gpt_partuuid.clone(),
+        rel_path: v.rel_path.clone(),
+    })
+}
+
+fn share_status_to_proto(st: DaemonShareStatus, role: Role) -> v1::DeviceShareStatus {
+    let proto_state = match st.state {
+        ShareState::NotShared => v1::DeviceShareState::NotShared,
+        ShareState::Healthy => v1::DeviceShareState::Healthy,
+        ShareState::NoVault => v1::DeviceShareState::NoVault,
+        ShareState::VaultUnavailable => v1::DeviceShareState::VaultUnavailable,
+        ShareState::Stale => v1::DeviceShareState::Stale,
+        ShareState::WrongMachine => v1::DeviceShareState::WrongMachine,
+        ShareState::Revoked => v1::DeviceShareState::Revoked,
+        ShareState::Corrupt => v1::DeviceShareState::Corrupt,
+    };
+    v1::DeviceShareStatus {
+        state: proto_state.into(),
+        device_name: if role == Role::Operator {
+            st.device_name
+        } else {
+            String::new()
+        },
+        device_id: if role == Role::Operator {
+            st.device_id
+        } else {
+            String::new()
+        },
+        key_generation: st.key_generation,
+        bound_factors: st.bound_factors,
+        guidance: share_guidance(st.state).to_owned(),
+    }
+}
+
+fn normalize_account_number(raw: &str) -> Result<SecretString, Status> {
+    if raw.len() > 64 {
+        return Err(Status::invalid_argument("account number is too long"));
+    }
+    let digits: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .collect();
+    if !(10..=32).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Status::invalid_argument(
+            "account number must be 10 to 32 ASCII digits",
+        ));
+    }
+    Ok(SecretString::new(digits))
+}
+
+fn mullvad_status(e: MullvadError) -> Status {
+    let redactor = Redactor::for_logs();
+    match e {
+        MullvadError::Unavailable(m) => Status::unavailable(redactor.redact(&m).text),
+        MullvadError::Rejected(m) => Status::failed_precondition(redactor.redact(&m).text),
+        MullvadError::Unsupported(what) => {
+            Status::unimplemented(format!("VPN daemon does not support {what}"))
+        }
+        MullvadError::Protocol(m) => Status::internal(redactor.redact(&m).text),
+    }
+}
+
+fn account_info_to_proto(info: AccountDeviceInfo) -> v1::AccountStatus {
+    let state = match info.state {
+        AccountDeviceState::LoggedIn => v1::AccountDeviceState::LoggedIn,
+        AccountDeviceState::LoggedOut => v1::AccountDeviceState::LoggedOut,
+        AccountDeviceState::Revoked => v1::AccountDeviceState::Revoked,
+    };
+    let expiry = info.expiry_unix_secs.map(|secs| prost_types::Timestamp {
+        seconds: secs,
+        nanos: 0,
+    });
+    v1::AccountStatus {
+        state: state.into(),
+        device_name: info.device_name,
+        device_id: info.device_id,
+        expiry,
+    }
 }
 
 /// Plain-text diagnostics report (redacted by the caller).
@@ -924,3 +1441,49 @@ pub use convert::block_reason_to_proto;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    #[test]
+    fn vault_paths_cannot_leave_the_volume() {
+        let locator = |id: &str, path: &str| {
+            validate_vault_locator(&v1::DeviceShareVaultLocator {
+                gpt_partuuid: id.into(),
+                rel_path: path.into(),
+            })
+            .is_ok()
+        };
+        let id = "11111111-2222-3333-4444-555555555555";
+        assert!(locator(id, "EFI/Burrow/share.vault"));
+        let bad = [
+            "",
+            "/etc/shadow",
+            "a/../b",
+            "..",
+            "a//b",
+            "a/",
+            r"..\x",
+            r"\\host\share",
+            "C:/x",
+            "a\0b",
+        ];
+        for path in bad {
+            assert!(!locator(id, path), "{path:?}");
+        }
+        for bad_id in ["", "../sda1", "/dev/sda1"] {
+            assert!(!locator(bad_id, "EFI/Burrow"), "{bad_id:?}");
+        }
+    }
+
+    #[test]
+    fn daemon_errors_do_not_echo_what_was_sent() {
+        let status = without_secrets(
+            Status::failed_precondition("account 1234567890 rejected"),
+            &[&"1234567890".to_owned(), &String::new()],
+        );
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), "account [REDACTED] rejected");
+    }
+}

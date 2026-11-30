@@ -1,0 +1,33 @@
+# The patched VPN daemon, installed under Burrow's own names so it does not
+# share a unit, socket or state directory with an official installation.
+# Paths: /var/run/burrow-vpnd (socket), /etc/burrow-vpnd, /var/cache/burrow-vpnd,
+# /var/log/burrow-vpnd.
+#
+# Deliberately not sandboxed like burrow-service: it manages the firewall,
+# routing, sysctls and the tunnel device.
+[Unit]
+Description=Burrow VPN daemon
+Documentation=https://github.com/mullscale/mullscale
+Wants=burrow-vpnd-early-boot.service network-pre.target
+After=burrow-vpnd-early-boot.service network-pre.target network.target
+Before=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=20
+
+[Service]
+ExecStart=/usr/lib/burrow/burrow-mullvad-daemon -v --disable-stdout-timestamps
+Environment=MULLVAD_RESOURCE_DIR=/usr/lib/burrow
+# Send TLS SNI on API connections. Some inspecting firewalls MITM only
+# SNI-less TLS; sending SNI lets Burrow's pinned-cert check reach the real
+# API (pinning still rejects any forged cert). Remove to match upstream
+# behaviour on SNI-censoring networks. See docs/bypass.md.
+Environment=BURROW_API_SEND_SNI=1
+Restart=always
+RestartSec=1
+# SIGUSR1 makes the daemon enter lockdown before it stops, so a restart does
+# not leak.
+RestartKillSignal=SIGUSR1
+
+[Install]
+WantedBy=multi-user.target
+Also=burrow-vpnd-early-boot.service

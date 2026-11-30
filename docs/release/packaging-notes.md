@@ -10,7 +10,7 @@ All packaging pipelines **must** verify staged third-party binaries against `pac
 
 - Linux / macOS:
   ```bash
-  scripts/ci/verify-checksums.sh --target x86_64-unknown-linux-gnu --dir target/bundle/x86_64-unknown-linux-gnu
+  bash scripts/ci/verify-checksums.sh --target x86_64-unknown-linux-gnu --dir target/bundle/x86_64-unknown-linux-gnu
   ```
 - Windows:
   ```powershell

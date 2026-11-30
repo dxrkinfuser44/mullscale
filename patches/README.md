@@ -8,15 +8,27 @@ the `.patch` files are the reviewable, exported form. Analysis: [`docs/upstream/
 ## Workflow
 
 1. Commit changes inside the submodule as small logical commits (one concern each).
-2. Run `scripts/refresh-patches.sh` (or `scripts/refresh-patches.ps1`). It re-exports
+2. Run `bash scripts/refresh-patches.sh` (or `scripts/refresh-patches.ps1`). It re-exports
    `git format-patch <pinned>..HEAD` into `patches/mullvad/` and verifies that the series applies
    cleanly with `git am` to a fresh temporary worktree of the pinned commit and reproduces the
    submodule's tree exactly.
-3. Review and commit the regenerated patches together with the submodule pointer.
+3. Review and commit the regenerated patches. Do **not** commit the submodule pointer: it stays at
+   the pristine upstream commit in `PINNED_REV`, because nobody else can fetch the local patch
+   commits. Builds reconstruct the patched tree from that commit plus these files.
+
+## Building the daemon
+
+`bash scripts/build-mullvad-daemon.sh` (Linux) checks that the recorded submodule commit equals
+`PINNED_REV`, applies the series with `git am` to a temporary clone, builds `mullvad-daemon` with
+`--locked`, and writes `target/bundle/<target>/burrow-mullvad-daemon` with a `.attestation` file
+(pinned commit, patched tree, series hash, compiler, digest). Copy the digest into
+`packaging/checksums.toml` only after review. `--apply-only` checks the series without building.
+There is no Windows build script yet: the Windows daemon also needs upstream's native modules.
 
 ## Rebasing to a new upstream tag
 
 1. Pick the tag per `selection_rule` in `PINNED_REV`; `git fetch --tags` in the submodule.
 2. `git rebase --onto <new-commit> <old-pinned> burrow/patch-series`; resolve conflicts.
-3. Update `PINNED_REV` (tag, commit, dates), run the refresh script, re-run checks and the
+3. Update `PINNED_REV` (tag, commit, dates) and `upstream.mullvad_daemon.version` in
+   `packaging/checksums.toml`, run the refresh script, re-run checks and the
    Linux/Windows leak gates, and update the drift notes in `mullvad-analysis.md`.

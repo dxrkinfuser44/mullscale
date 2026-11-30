@@ -25,10 +25,14 @@ pub enum Role {
 /// RPC classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcClass {
-    /// Reads state; no effect, no sensitive data.
+    /// Reads state; no effect. Available to read-only peers, so it must not
+    /// return inventory that identifies networks, devices or programs.
     Read,
-    /// Changes state, starts work, or returns sensitive data (auth URLs,
-    /// diagnostics).
+    /// Reads that return such data: Wi-Fi names (network profiles), tailnet
+    /// peers and executable paths (split-tunnel rules).
+    Sensitive,
+    /// Changes state, starts work, or returns secrets-adjacent data
+    /// (diagnostics).
     Mutate,
 }
 
@@ -37,7 +41,7 @@ impl RpcClass {
     pub const fn required_role(self) -> Role {
         match self {
             RpcClass::Read => Role::ReadOnly,
-            RpcClass::Mutate => Role::Operator,
+            RpcClass::Sensitive | RpcClass::Mutate => Role::Operator,
         }
     }
 }

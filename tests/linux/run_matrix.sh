@@ -18,7 +18,7 @@ CHECK_PREREQS_ONLY=0
 
 usage() {
   cat <<'EOF'
-Usage: sudo ./tests/linux/run_matrix.sh [OPTIONS]
+Usage: sudo bash ./tests/linux/run_matrix.sh [OPTIONS]
 
 Options:
   --distro <auto|ubuntu|debian|fedora|arch>  Distro profile (default: auto)

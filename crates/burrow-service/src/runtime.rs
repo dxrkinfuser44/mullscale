@@ -18,8 +18,9 @@ use crate::config::Config;
 use crate::driver::{Deps, Driver, DriverConfig, Input, watch_daemon};
 use crate::mullvad::grpc::GrpcMullvad;
 use crate::mullvad::supervisor::{VpnDaemonPaths, VpnDaemonSupervisor};
-use crate::persist::{self, INTENT_FILE, Loaded, Store};
+use crate::persist::{self, INTENT_FILE, InstanceLock, Loaded, Store};
 use crate::policy::{PolicyParams, SystemVerifier};
+use crate::process::{SocketState, probe_socket};
 use crate::server::BurrowService;
 use crate::server::acl::AccessPolicy;
 use crate::server::listener;
@@ -34,6 +35,9 @@ pub enum RuntimeError {
     /// State/run directory problem.
     #[error(transparent)]
     Persist(#[from] persist::PersistError),
+    /// API socket already served by someone else, or unprobeable.
+    #[error("refusing to start: {0} is in use or cannot be checked")]
+    SocketInUse(String),
     /// Socket problem.
     #[error("cannot bind {0}: {1}")]
     Bind(String, std::io::Error),
@@ -48,12 +52,23 @@ pub enum RuntimeError {
     Signal(std::io::Error),
 }
 
+/// Where the packages install the patched VPN daemon.
+const PACKAGED_VPND_BIN: &str = "/usr/lib/burrow/burrow-mullvad-daemon";
+
 fn protected_components(cfg: &Config) -> ProtectedComponents {
     let mut p = ProtectedComponents::default();
-    let mut paths = vec![cfg.tailscaled_bin.clone()];
+    let mut paths = vec![
+        // Packaged installs run the VPN daemon as its own unit.
+        Path::new(PACKAGED_VPND_BIN).to_owned(),
+    ];
     paths.extend(cfg.mullvad_bin.clone());
     if let Ok(me) = std::env::current_exe() {
         paths.push(me);
+    }
+    if let Some(s) = cfg.tailscaled_bin.to_str()
+        && let Ok(e) = ExecutablePath::parse(s, PathFlavor::Unix)
+    {
+        p = p.with_tailscaled_path(e);
     }
     for path in paths {
         if let Some(s) = path.to_str()
@@ -83,11 +98,27 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
 
     persist::ensure_private_dir(&cfg.state_dir)?;
     persist::ensure_dir_mode(&cfg.run_dir, 0o755)?;
+    // Single instance: taken before any daemon, PID file or state document is
+    // touched, and held until this function returns.
+    let _run_lock = InstanceLock::acquire(&cfg.run_dir)?;
+    let _state_lock = (cfg.state_dir != cfg.run_dir)
+        .then(|| InstanceLock::acquire(&cfg.state_dir))
+        .transpose()?;
     if let Some(parent) = cfg.socket.parent()
         && parent != cfg.run_dir
     {
-        persist::ensure_dir_mode(parent, 0o755)?;
+        persist::ensure_socket_parent(parent)?;
     }
+    // Checked again by `bind`; checking here stops a misconfigured second
+    // service before it drives a daemon.
+    if !matches!(
+        probe_socket(&cfg.socket).await,
+        Ok(SocketState::Absent | SocketState::Stale)
+    ) {
+        return Err(RuntimeError::SocketInUse(cfg.socket.display().to_string()));
+    }
+    // Start-up fails if the LocalAPI socket cannot be kept private.
+    persist::ensure_private_dir(&cfg.tailscaled_socket_dir())?;
     let operator_gid = match nix::unistd::Group::from_name(&cfg.group) {
         Ok(Some(g)) => Some(g.gid.as_raw()),
         _ => {
@@ -143,7 +174,7 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
             protected: protected.clone(),
         },
         deps,
-        store,
+        store.clone(),
         intent,
         settings,
         profiles,
@@ -201,6 +232,7 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
 
     // API socket.
     let listener = listener::bind(&cfg.socket, operator_gid, cfg.public_read)
+        .await
         .map_err(|e| RuntimeError::Bind(cfg.socket.display().to_string(), e))?;
     let policy = AccessPolicy {
         operator_gid,
@@ -208,8 +240,14 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
         service_uid: nix::unistd::geteuid().as_raw(),
     };
     let incoming = listener::incoming(listener, policy);
-    let svc = BurrowService::new(handle.clone(), mullvad.clone(), localapi.clone(), protected)
-        .into_server();
+    let svc = BurrowService::new(
+        handle.clone(),
+        mullvad.clone(),
+        localapi.clone(),
+        protected,
+        store.clone(),
+    )
+    .into_server();
 
     let mut sigterm = signal(SignalKind::terminate()).map_err(RuntimeError::Signal)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(RuntimeError::Signal)?;
@@ -229,12 +267,20 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
         .await;
 
     crate::notify::stopping();
-    handle.shutdown().await;
+    let locked_down = handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(30), driver_task).await;
     if let Some(v) = vpnd {
-        // Lockdown was asserted by the driver's shutdown: the daemon keeps
-        // its blocking firewall across the stop.
-        v.stop().await;
+        if locked_down {
+            // The daemon keeps its blocking firewall across the stop.
+            v.stop().await;
+        } else {
+            // A graceful stop could reset the firewall, so kill the process
+            // without sending it a shutdown request.
+            tracing::error!(
+                "lockdown not confirmed: force-killing the VPN daemon without a shutdown request"
+            );
+            v.force_kill().await;
+        }
     }
     remove_socket(&cfg.socket);
     served.map_err(|e| RuntimeError::Serve(e.to_string()))

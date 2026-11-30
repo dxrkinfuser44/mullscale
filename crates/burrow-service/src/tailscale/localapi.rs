@@ -16,7 +16,6 @@ use crate::mullvad::BoxFut;
 /// Per-request timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Response body limit.
-#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// How long `up` waits for an interactive login URL.
 const AUTH_URL_WAIT: Duration = Duration::from_secs(10);
@@ -24,7 +23,6 @@ const AUTH_URL_WAIT: Duration = Duration::from_secs(10);
 /// LocalAPI client.
 #[derive(Debug, Clone)]
 pub struct LocalApiClient {
-    #[cfg_attr(not(unix), allow(dead_code))]
     socket: PathBuf,
 }
 
@@ -56,14 +54,6 @@ impl LocalApiClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<bytes::Bytes, LocalApiError> {
-        use burrow_core::redact::Redactor;
-        use http_body_util::{BodyExt, Full, Limited};
-        use hyper_util::rt::TokioIo;
-
-        use crate::mullvad::bounded;
-
-        let unavailable =
-            |e: &dyn std::fmt::Display| LocalApiError::Unavailable(bounded(&e.to_string(), 200));
         check_socket(&self.socket).map_err(|e| unavailable(&e))?;
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
@@ -75,47 +65,23 @@ impl LocalApiClient {
                 "LocalAPI peer is not privileged; refusing".into(),
             ));
         }
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| unavailable(&e))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let payload = match &body {
-            Some(v) => bytes::Bytes::from(
-                serde_json::to_vec(v).map_err(|e| LocalApiError::Malformed(e.to_string()))?,
-            ),
-            None => bytes::Bytes::new(),
-        };
-        let req = http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(http::header::HOST, "local-tailscaled.sock")
-            .header("Sec-Tailscale", "localapi")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(payload))
-            .map_err(|e| LocalApiError::Malformed(e.to_string()))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| unavailable(&e))?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), MAX_BODY)
-            .collect()
-            .await
-            .map_err(|_| LocalApiError::Malformed("body too large or truncated".into()))?
-            .to_bytes();
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&body);
-            return Err(LocalApiError::Http {
-                status: status.as_u16(),
-                message: bounded(&Redactor::for_logs().redact(&text).text, 200),
-            });
-        }
-        Ok(body)
+        exchange(stream, method, path, body).await
     }
 
-    #[cfg(not(unix))]
+    /// Windows: only the fixed tailscaled pipe, verified before use.
+    #[cfg(windows)]
+    async fn request_inner(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<bytes::Bytes, LocalApiError> {
+        let _ = &self.socket;
+        let pipe = burrow_winsys::open_tailscaled_pipe().map_err(|e| unavailable(&e))?;
+        exchange(pipe, method, path, body).await
+    }
+
+    #[cfg(not(any(unix, windows)))]
     async fn request_inner(
         &self,
         _method: http::Method,
@@ -123,7 +89,7 @@ impl LocalApiClient {
         _body: Option<Value>,
     ) -> Result<bytes::Bytes, LocalApiError> {
         Err(LocalApiError::Unavailable(
-            "LocalAPI is only supported on Linux".into(),
+            "LocalAPI is not supported on this platform".into(),
         ))
     }
 
@@ -133,6 +99,66 @@ impl LocalApiClient {
             .await?;
         serde_json::from_slice(&b).map_err(|_| LocalApiError::Malformed("prefs".into()))
     }
+}
+
+fn unavailable(e: &dyn std::fmt::Display) -> LocalApiError {
+    LocalApiError::Unavailable(crate::mullvad::bounded(&e.to_string(), 200))
+}
+
+/// One HTTP/1.1 request over an already verified stream.
+async fn exchange<S>(
+    stream: S,
+    method: http::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<bytes::Bytes, LocalApiError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use burrow_core::redact::Redactor;
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper_util::rt::TokioIo;
+
+    use crate::mullvad::bounded;
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| unavailable(&e))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = match &body {
+        Some(v) => bytes::Bytes::from(
+            serde_json::to_vec(v).map_err(|e| LocalApiError::Malformed(e.to_string()))?,
+        ),
+        None => bytes::Bytes::new(),
+    };
+    let req = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, "local-tailscaled.sock")
+        .header("Sec-Tailscale", "localapi")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(payload))
+        .map_err(|e| LocalApiError::Malformed(e.to_string()))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| unavailable(&e))?;
+    let status = resp.status();
+    let body = Limited::new(resp.into_body(), MAX_BODY)
+        .collect()
+        .await
+        .map_err(|_| LocalApiError::Malformed("body too large or truncated".into()))?
+        .to_bytes();
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&body);
+        return Err(LocalApiError::Http {
+            status: status.as_u16(),
+            message: bounded(&Redactor::for_logs().redact(&text).text, 200),
+        });
+    }
+    Ok(body)
 }
 
 #[cfg(unix)]
@@ -214,16 +240,20 @@ impl LocalApi for LocalApiClient {
         })
     }
 
-    fn down(&self) -> BoxFut<'_, Result<(), LocalApiError>> {
+    fn set_want_running(&self, on: bool) -> BoxFut<'_, Result<(), LocalApiError>> {
         Box::pin(async move {
             self.request(
                 http::Method::PATCH,
                 "/localapi/v0/prefs",
-                Some(json!({"WantRunningSet": true, "WantRunning": false})),
+                Some(json!({"WantRunningSet": true, "WantRunning": on})),
             )
             .await
             .map(|_| ())
         })
+    }
+
+    fn down(&self) -> BoxFut<'_, Result<(), LocalApiError>> {
+        self.set_want_running(false)
     }
 
     fn set_exit_node(

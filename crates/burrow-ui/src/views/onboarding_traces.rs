@@ -247,8 +247,8 @@ const GLOW: [(f32, f32); 7] = [
 ];
 
 /// Pulse redraw rate. The traces, glow and medallion are static; only the
-/// comet pulses move, and they read as smooth motion at 30 fps.
-pub const PULSE_FPS: f64 = 30.0;
+/// comet pulses move. 12 fps trades some smoothness for far less CPU and GPU.
+pub const PULSE_FPS: f64 = 12.0;
 
 /// Solid tube width in logical px for a stage of `w` x `h`.
 fn core_width(w: f32, h: f32) -> f32 {

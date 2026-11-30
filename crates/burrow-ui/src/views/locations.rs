@@ -58,10 +58,15 @@ pub fn render(
 
     // Compact header so the relay list gets most of the window: one title
     // row, the offline line tight under it, a one-line info strip.
-    let info = SharedString::from(format!(
-        "ℹ {} Changing location pauses tailnet connectivity briefly; traffic stays blocked until verified.",
-        location_note(mode, exit.as_deref())
-    ));
+    let info = SharedString::from(if crate::state::unmanaged(&app.vm.service_state) {
+        "ℹ Sets the location in your installed VPN app. Burrow does not verify protection."
+            .to_string()
+    } else {
+        format!(
+            "ℹ {} Changing location pauses tailnet connectivity briefly; traffic stays blocked until verified.",
+            location_note(mode, exit.as_deref())
+        )
+    });
     let root = ui::page(palette, "LOCATIONS")
         .flex_1()
         .min_h_0()

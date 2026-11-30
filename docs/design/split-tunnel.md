@@ -18,11 +18,12 @@ For a flow `(executable?, destination)`:
 
 1. **Not active** (orchestrator not `Active`): `Blocked`.
 2. **Tailnet destination** (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) while tailscaled runs (A/B/C/D): `Tailnet`.
-3. **Protected component** (see below): user rules never apply. tailscaled underlay: tunnel in A/C/D, direct in B (Burrow's own system exclusion). Other protected components always use the Mullvad tunnel.
-4. **Mode D**: `Tailnet` (internet traffic uses the selected tailnet exit node; rules ignored).
-5. Any matching **Include** ⇒ `MullvadTunnel`. *Include always beats exclude, regardless of prefix length or selector specificity.*
-6. Any matching, **non-suspended Exclude** ⇒ `Direct`. Suspended exclusions are skipped (their traffic is tunneled).
-7. Otherwise `MullvadTunnel`.
+3. **Mullvad in-tunnel gateway/DNS destination** (`10.64.0.0/10`, `fc00:bbbb:bbbb:bb01::/64`): `MullvadTunnel`; executable-only rules cannot bypass these routes, including in Mode D.
+4. **Protected component** (see below): user rules never apply. tailscaled underlay: tunnel in A/C/D, direct in B (Burrow's own system exclusion). Other protected components always use the Mullvad tunnel.
+5. **Mode D**: `Tailnet` (internet traffic uses the selected tailnet exit node; rules ignored).
+6. Any matching **Include** ⇒ `MullvadTunnel`. *Include always beats exclude, regardless of prefix length or selector specificity.*
+7. Any matching, **non-suspended Exclude** ⇒ `Direct`. Suspended exclusions are skipped (their traffic is tunneled).
+8. Otherwise `MullvadTunnel`.
 
 A flow whose originating executable is unknown only matches CIDR-only rules. Results are independent of rule order (tested by property tests).
 

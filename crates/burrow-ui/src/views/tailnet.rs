@@ -19,7 +19,7 @@ use crate::state::{
     AppAction, MeshUnderlay, PeerFilter, SecuritySummary, StatusBadge, StatusTone,
     exit_node_display, exit_node_id,
 };
-use crate::text::escape_untrusted_text;
+use crate::text::{escape_untrusted_text, login_url_host};
 use crate::theme::{ThemePalette, space};
 use crate::ui::{self, ButtonKind, tok};
 use crate::views::list::{self, PEER_ROW_H, row_action, row_shell};
@@ -161,6 +161,11 @@ pub fn render(
                 .child(use_exit)
                 .into_any_element()
         }
+        None if app.vm.service_state.protection
+            == burrow_proto::v1::ProtectionStatus::Unmanaged as i32 =>
+        {
+            ui::muted(palette, "Managed by your installed mesh app.").into_any_element()
+        }
         None => ui::muted(palette, "Mode not reported.").into_any_element(),
     };
 
@@ -219,7 +224,7 @@ pub fn render(
         .vm
         .tailnet_auth_url
         .clone()
-        .filter(|u| u.starts_with("https://"));
+        .filter(|u| login_url_host(u).is_some());
     let auth_row = auth.map(|url| {
         let u1 = url.clone();
         let u2 = url.clone();
@@ -245,7 +250,8 @@ pub fn render(
         );
         ui::strip(palette, StatusTone::Info)
             .child(div().flex_1().min_w_0().child(SharedString::from(format!(
-                "ℹ Mesh login needed: {}",
+                "ℹ Mesh login needed at {}: {}",
+                login_url_host(&url).unwrap_or_default(),
                 escape_untrusted_text(&url)
             ))))
             .child(

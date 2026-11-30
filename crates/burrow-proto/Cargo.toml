@@ -15,6 +15,10 @@ prost-types.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+burrow-winsys.workspace = true
 
 [build-dependencies]
 protox.workspace = true

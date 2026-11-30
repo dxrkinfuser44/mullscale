@@ -357,14 +357,24 @@ impl BurrowApp {
         let mut changed = false;
 
         for update in self.ipc.drain_updates() {
-            // The liveness probe re-sends an identical `State` every couple
-            // of seconds: only a real change re-renders.
-            let before = matches!(update, IpcUpdate::State(_))
+            // Only a real change re-renders:
+            // * the liveness probe re-sends an identical `State` every
+            //   couple of seconds;
+            // * offline retries emit a new `ConnectionStatus` (attempt
+            //   counter, next-retry delay) every few seconds, but nothing
+            //   shown depends on those: a change of health is picked up by
+            //   the `health_at` check below;
+            // * a refetch of identical data leaves `data_rev` untouched.
+            let state_before = matches!(update, IpcUpdate::State(_))
                 .then(|| (self.vm.service_state.clone(), self.vm.last_revision));
+            let renders = update_always_renders(&update);
+            let data_rev = self.vm.data_rev;
             self.apply_update(update, now, cx);
-            changed |= before.is_none_or(|(state, rev)| {
-                state != self.vm.service_state || rev != self.vm.last_revision
-            });
+            changed |= renders
+                || data_rev != self.vm.data_rev
+                || state_before.is_some_and(|(state, rev)| {
+                    state != self.vm.service_state || rev != self.vm.last_revision
+                });
         }
 
         for action in self.tray.poll_actions() {
@@ -988,4 +998,26 @@ fn debug_start_screen(name: &str) -> Option<Screen> {
 /// Helper used by several screens: the current target mode.
 pub fn current_mode(app: &BurrowApp) -> Option<RoutingMode> {
     target_mode(&app.vm.service_state)
+}
+
+/// Whether an update must re-render regardless of the view-model's
+/// `data_rev`. `State` and the idempotent data setters are decided by
+/// comparison after applying; `ConnectionStatus` never renders on its own
+/// (health transitions are detected separately).
+fn update_always_renders(update: &IpcUpdate) -> bool {
+    !matches!(
+        update,
+        IpcUpdate::State(_)
+            | IpcUpdate::ConnectionStatus(_)
+            | IpcUpdate::Relays(_)
+            | IpcUpdate::TailnetStatus(_)
+            | IpcUpdate::TailnetAuthUrl(_)
+            | IpcUpdate::TailnetPeers(_)
+            | IpcUpdate::Settings(_)
+            | IpcUpdate::Profiles(_)
+            | IpcUpdate::SplitRules(_)
+            | IpcUpdate::RuleFindings(_)
+            | IpcUpdate::PathInspection(_)
+            | IpcUpdate::LeakReport(_)
+    )
 }

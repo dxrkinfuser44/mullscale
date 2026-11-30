@@ -235,9 +235,19 @@ pub fn protection(state: &v1::State) -> Option<v1::ProtectionStatus> {
     }
 }
 
+/// The service is driving separately installed apps, so no copy may claim
+/// that Burrow blocks, verifies or protects anything.
+pub fn unmanaged(state: &v1::State) -> bool {
+    protection(state) == Some(v1::ProtectionStatus::Unmanaged)
+}
+
 /// Underlay for the current target mode. Mode C relies on `protection`
 /// until the contract reports the underlay (`deviations.md` §C1).
 pub fn underlay(state: &v1::State) -> MeshUnderlay {
+    // Burrow makes no claim about how separately installed apps route.
+    if protection(state) == Some(v1::ProtectionStatus::Unmanaged) {
+        return MeshUnderlay::Unknown;
+    }
     match target_mode(state) {
         Some(RoutingMode::B) => MeshUnderlay::Direct,
         Some(RoutingMode::C) => match protection(state) {
@@ -480,6 +490,27 @@ impl SecuritySummary {
                     )
                     .with_short("NOT PROTECTED")
                 }
+            }
+            Some(v1::ProtectionStatus::Unmanaged) => {
+                let kind = state.tunnel.as_ref().map_or(0, |t| t.kind);
+                let (label, short) = match v1::TunnelStateKind::try_from(kind) {
+                    Ok(v1::TunnelStateKind::Connected) => (
+                        "STOCK APPS · VPN CONNECTED · NOT VERIFIED BY BURROW",
+                        "VPN CONNECTED",
+                    ),
+                    Ok(v1::TunnelStateKind::Connecting) => {
+                        ("STOCK APPS · VPN CONNECTING", "VPN CONNECTING")
+                    }
+                    Ok(v1::TunnelStateKind::Disconnected) => {
+                        ("STOCK APPS · VPN DISCONNECTED", "VPN DISCONNECTED")
+                    }
+                    Ok(v1::TunnelStateKind::Disconnecting) => {
+                        ("STOCK APPS · VPN DISCONNECTING", "VPN DISCONNECTING")
+                    }
+                    Ok(v1::TunnelStateKind::Error) => ("STOCK APPS · VPN ERROR", "VPN ERROR"),
+                    _ => ("STOCK APPS · VPN STATE UNKNOWN", "VPN UNKNOWN"),
+                };
+                StatusBadge::new("▲", label, StatusTone::Weaker).with_short(short)
             }
             Some(v1::ProtectionStatus::Unspecified) => unreachable_unknown(),
         };
@@ -1110,6 +1141,10 @@ pub struct AppViewModel {
     /// Bumped whenever relays, pinned relays or tailnet peers change, so
     /// list views rebuild their cached rows only then (`views::list`).
     pub list_rev: u64,
+    /// Bumped whenever a data setter actually changed the view-model, so a
+    /// refetch that returns identical data causes neither a render nor a
+    /// list reindex.
+    pub data_rev: u64,
     /// `None` until the service reports settings.
     pub settings: Option<v1::Settings>,
     pub profiles: Vec<v1::NetworkProfile>,
@@ -1158,6 +1193,7 @@ impl Default for AppViewModel {
             tailnet_peers: Vec::new(),
             tailnet_auth_url: None,
             list_rev: 0,
+            data_rev: 0,
             settings: None,
             profiles: Vec::new(),
             split_rules: Vec::new(),
@@ -1330,6 +1366,13 @@ impl AppViewModel {
     /// Whether the primary action is "Disconnect" (known connected/securing/
     /// blocked state). Unknown status offers nothing (controls disabled).
     pub fn is_connected_or_active(&self) -> bool {
+        if protection(&self.service_state) == Some(v1::ProtectionStatus::Unmanaged) {
+            let kind = self.service_state.tunnel.as_ref().map_or(0, |t| t.kind);
+            return matches!(
+                v1::TunnelStateKind::try_from(kind),
+                Ok(v1::TunnelStateKind::Connected | v1::TunnelStateKind::Connecting)
+            );
+        }
         matches!(
             protection(&self.service_state),
             Some(
@@ -1426,8 +1469,11 @@ impl AppViewModel {
                 self.ipc_status = status;
             }
             AppAction::SetRelays(relays) => {
-                self.relays = relays;
-                self.list_rev += 1;
+                if self.relays != relays {
+                    self.relays = relays;
+                    self.list_rev += 1;
+                    self.data_rev += 1;
+                }
             }
             AppAction::TogglePinRelay(hostname) => {
                 if let Some(pos) = self.pinned_relays.iter().position(|h| h == &hostname) {
@@ -1439,28 +1485,70 @@ impl AppViewModel {
             }
             AppAction::SetLocationFilter(f) => self.location_filter = f,
             AppAction::SetTailnetStatus(status) => {
-                if !status.auth_url.is_empty() {
+                let url_changed = !status.auth_url.is_empty()
+                    && self.tailnet_auth_url.as_deref() != Some(status.auth_url.as_str());
+                if url_changed {
                     self.tailnet_auth_url = Some(status.auth_url.clone());
                 }
-                self.tailnet_status = Some(status);
+                if url_changed || self.tailnet_status.as_ref() != Some(&status) {
+                    self.tailnet_status = Some(status);
+                    self.data_rev += 1;
+                }
             }
-            AppAction::SetTailnetAuthUrl(url) => self.tailnet_auth_url = url,
+            AppAction::SetTailnetAuthUrl(url) => {
+                if self.tailnet_auth_url != url {
+                    self.tailnet_auth_url = url;
+                    self.data_rev += 1;
+                }
+            }
             AppAction::SetTailnetPeers(peers) => {
-                self.tailnet_peers = peers;
-                self.list_rev += 1;
+                if self.tailnet_peers != peers {
+                    self.tailnet_peers = peers;
+                    self.list_rev += 1;
+                    self.data_rev += 1;
+                }
             }
             AppAction::SetPeerFilter(f) => self.peer_filter = f,
             AppAction::SetRuleFilter(f) => self.rule_filter = f,
-            AppAction::SetSettings(s) => self.settings = Some(s),
-            AppAction::SetProfiles(p) => self.profiles = p,
+            AppAction::SetSettings(s) => {
+                if self.settings.as_ref() != Some(&s) {
+                    self.settings = Some(s);
+                    self.data_rev += 1;
+                }
+            }
+            AppAction::SetProfiles(p) => {
+                if self.profiles != p {
+                    self.profiles = p;
+                    self.data_rev += 1;
+                }
+            }
             AppAction::SetSplitRules(r) => {
+                let before = self.suspension_causes.len();
                 self.suspension_causes
                     .retain(|id, _| r.iter().any(|rule| &rule.id == id && rule.suspended));
-                self.split_rules = r;
+                if self.split_rules != r || self.suspension_causes.len() != before {
+                    self.split_rules = r;
+                    self.data_rev += 1;
+                }
             }
-            AppAction::SetRuleFindings(f) => self.rule_findings = f,
-            AppAction::SetPathInspection(p) => self.path_inspection = Some(p),
-            AppAction::SetLeakReport(r) => self.leak_report = Some(r),
+            AppAction::SetRuleFindings(f) => {
+                if self.rule_findings != f {
+                    self.rule_findings = f;
+                    self.data_rev += 1;
+                }
+            }
+            AppAction::SetPathInspection(p) => {
+                if self.path_inspection.as_ref() != Some(&p) {
+                    self.path_inspection = Some(p);
+                    self.data_rev += 1;
+                }
+            }
+            AppAction::SetLeakReport(r) => {
+                if self.leak_report.as_ref() != Some(&r) {
+                    self.leak_report = Some(r);
+                    self.data_rev += 1;
+                }
+            }
             AppAction::SetSearchQuery(q) => self.search_query = q,
             AppAction::ToggleTheme => {
                 self.theme_mode = match self.theme_mode {
@@ -1580,6 +1668,69 @@ mod tests {
             tailnet: Some(v1::TailnetSummary::default()),
             ..default_offline_state()
         }
+    }
+
+    #[test]
+    fn identical_refetch_changes_nothing() {
+        let mut vm = AppViewModel::default();
+        let relays = vec![v1::RelayCountry {
+            code: "se".into(),
+            ..Default::default()
+        }];
+        let peers = vec![v1::TailnetPeer {
+            id: "p1".into(),
+            ..Default::default()
+        }];
+        vm.reduce(AppAction::SetRelays(relays.clone()));
+        vm.reduce(AppAction::SetTailnetPeers(peers.clone()));
+        vm.reduce(AppAction::SetTailnetStatus(v1::TailnetStatus {
+            auth_url: "https://login.example/a".into(),
+            ..Default::default()
+        }));
+        vm.reduce(AppAction::SetSettings(v1::Settings::default()));
+        vm.reduce(AppAction::SetProfiles(Vec::new()));
+        vm.reduce(AppAction::SetLeakReport(v1::LeakCheckReport::default()));
+        let (list_rev, data_rev) = (vm.list_rev, vm.data_rev);
+        assert!(data_rev > 0 && list_rev > 0);
+
+        // Same data again: no revision moves, so nothing reindexes or renders.
+        vm.reduce(AppAction::SetRelays(relays.clone()));
+        vm.reduce(AppAction::SetTailnetPeers(peers.clone()));
+        vm.reduce(AppAction::SetTailnetStatus(v1::TailnetStatus {
+            auth_url: "https://login.example/a".into(),
+            ..Default::default()
+        }));
+        vm.reduce(AppAction::SetTailnetAuthUrl(Some(
+            "https://login.example/a".into(),
+        )));
+        vm.reduce(AppAction::SetSettings(v1::Settings::default()));
+        vm.reduce(AppAction::SetProfiles(Vec::new()));
+        vm.reduce(AppAction::SetSplitRules(Vec::new()));
+        vm.reduce(AppAction::SetRuleFindings(Vec::new()));
+        vm.reduce(AppAction::SetLeakReport(v1::LeakCheckReport::default()));
+        assert_eq!((vm.list_rev, vm.data_rev), (list_rev, data_rev));
+    }
+
+    #[test]
+    fn real_data_change_bumps_revisions() {
+        let mut vm = AppViewModel::default();
+        vm.reduce(AppAction::SetTailnetPeers(vec![v1::TailnetPeer {
+            id: "p1".into(),
+            ..Default::default()
+        }]));
+        let (l, d) = (vm.list_rev, vm.data_rev);
+        vm.reduce(AppAction::SetTailnetPeers(vec![v1::TailnetPeer {
+            id: "p2".into(),
+            ..Default::default()
+        }]));
+        assert_eq!((vm.list_rev, vm.data_rev), (l + 1, d + 1));
+        assert_eq!(vm.tailnet_peers[0].id, "p2");
+        vm.reduce(AppAction::SetTailnetAuthUrl(None));
+        assert_eq!(vm.data_rev, d + 1, "None over None is not a change");
+        vm.reduce(AppAction::SetTailnetAuthUrl(Some(
+            "https://x.example/".into(),
+        )));
+        assert_eq!(vm.data_rev, d + 2);
     }
 
     #[test]

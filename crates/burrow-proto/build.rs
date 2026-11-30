@@ -12,6 +12,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        // These carry secrets: `src/lib.rs` implements a redacted `Debug`.
+        .skip_debug([
+            ".burrow.v1.LoginAccountRequest",
+            ".burrow.v1.TailnetUpRequest",
+            ".burrow.v1.ExportDeviceShareResponse",
+            ".burrow.v1.ImportDeviceShareRequest",
+        ])
         .compile_fds(fds)?;
     Ok(())
 }

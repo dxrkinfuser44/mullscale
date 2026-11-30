@@ -192,6 +192,14 @@ pub trait LocalApi: Send + Sync + 'static {
     /// Brings the node up (login with an auth key or interactive). Returns
     /// the interactive login URL when login is needed.
     fn up(&self, opts: UpOptions) -> BoxFut<'_, Result<Option<String>, LocalApiError>>;
+    /// Turns an already signed-in node on or off, changing nothing else.
+    fn set_want_running(&self, _on: bool) -> BoxFut<'_, Result<(), LocalApiError>> {
+        Box::pin(async {
+            Err(LocalApiError::Unavailable(
+                "changing the run state is not supported".into(),
+            ))
+        })
+    }
     /// Sets WantRunning=false.
     fn down(&self) -> BoxFut<'_, Result<(), LocalApiError>>;
     /// Sets or clears (`None`) the exit node.
