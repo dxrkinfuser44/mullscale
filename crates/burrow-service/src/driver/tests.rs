@@ -968,6 +968,48 @@ async fn external_vpn_appearing_blocks_and_stops_tailscaled() {
     assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
 }
 
+/// End to end through `coexist::watch`: the arbiter flips clear → active
+/// while Active, then back to clear.
+#[tokio::test(start_paused = true)]
+async fn watched_arbiter_flip_blocks_then_recovers() {
+    let h = Harness::with_arbiter(intent(RoutingMode::A, false), Fakes::default());
+    tokio::spawn(crate::coexist::watch(
+        Arc::new(h.fakes.clone()),
+        h.handle.clone(),
+    ));
+    h.daemon_up().await;
+    h.connect().await;
+    h.wait_phase(Phase::Active).await;
+    assert!(h.fakes.w().ts_running);
+
+    h.fakes.w().log.clear();
+    h.fakes.w().external_active = true;
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::ExternalVpnActive,
+    ))
+    .await;
+    h.settle().await;
+    {
+        let w = h.fakes.w();
+        assert!(w.log.iter().any(|l| l == "arbiter:probe"), "{:?}", w.log);
+        assert!(!w.ts_running && w.lockdown, "{:?}", w.log);
+        assert!(w.mesh.as_ref().is_none_or(|m| m.interface_name.is_empty()));
+        assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
+    }
+    assert!(h.has_notice("external_vpn_active"));
+    assert!(h.handle.published().snapshot.want_connected);
+
+    // Clear again: the next poll re-runs the pipeline back to Active.
+    h.fakes.w().log.clear();
+    h.fakes.w().external_active = false;
+    h.wait_phase(Phase::Active).await;
+    assert!(!h.has_notice("external_vpn_active"));
+    let w = h.fakes.w();
+    assert!(w.ts_running && w.lockdown, "{:?}", w.log);
+    assert!(w.log.iter().any(|l| l == "ts:start"), "{:?}", w.log);
+    assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
+}
+
 // ---- H1: two-phase apply ----------------------------------------------------
 
 #[tokio::test(start_paused = true)]
