@@ -28,7 +28,7 @@ burrow-service / burrow CLI from the workspace.
 | Mesh routing rules (5200–5203) installed while connecting, withdrawn on disconnect | **failed, fixed by patch 0015** (IPv6 rule → EAFNOSUPPORT on IPv6-less kernels), pass after |
 | Fresh boot blocks; Mode C + `lockdown off` actually unblocks; `lockdown on` re-blocks | **failed** (boot hold kept the daemon locked while status said "lockdown off"), **fixed in burrow-service**, pass after |
 
-These checks are now automated in `tests/linux/ci/e2e.sh` (42 checks,
+These checks are now automated in `tests/linux/ci/e2e.sh` (43 checks,
 run by `.github/workflows/leak-tests.yml` on Ubuntu with IPv6 as well).
 An independent review found that an earlier version killed a wrapper
 subshell instead of burrow-service, so its crash/SIGTERM checks were

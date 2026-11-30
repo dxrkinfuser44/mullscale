@@ -287,6 +287,7 @@ switch ($Phase) {
         # Burrow boots fail-closed (Mode A, lockdown on): once the daemon's
         # firewall is up the runner is offline, so check the block at once
         # and relax it through the CLI before the slower checks.
+        Check 'dns-probe-positive-control-boot' (Test-Dns) 'the UDP DNS probe answers before Burrow starts'
         Register-Unblock 45
         Start-Service burrow-service
         Check 'cli-status' (Wait-Until { (Burrow status).Code -eq 0 } 40) 'burrow status exit 0 against the installed service'

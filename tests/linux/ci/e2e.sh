@@ -234,6 +234,7 @@ SVC_PID=""
 check sigterm-received "service logged its SIGTERM shutdown" grep -q "shutting down: stopping tailscaled and holding the VPN daemon blocked" "$LOG"
 wait "$svc" 2>/dev/null
 check sigterm-exits "SIGTERM: service ($svc) exited" gone "$svc"
+check sigterm-daemon-stops "SIGTERM: the supervised daemon ($dmn) stops too" wait_for 30 gone "$dmn"
 check sigterm-table-stays "SIGTERM: firewall persists after exit" table_present
 check sigterm-still-blocked "SIGTERM: machine stays blocked" blocked_all
 
