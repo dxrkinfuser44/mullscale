@@ -4,7 +4,14 @@
   Removes a Burrow install made by install.ps1.
 .DESCRIPTION
   Removes only what the install recorded, plus a Burrow service whose program
-  is inside the install folder. Needs no network.
+  is inside the install folder.
+  For an -Owned install: stops burrow-service, then BurrowVpnd; runs the fork's
+  `reset-firewall` (removes only Burrow's own WFP objects, patch 0012); runs
+  the fork's `remove-device` (network, best effort) only when no device-share
+  record exists in %ProgramData%\Burrow VPN Daemon; deletes the two services.
+  Never runs `driver remove ...`, and never touches the MullvadVPN or Tailscale
+  services, their folders or the split-tunnel driver. %ProgramData%\Burrow and
+  the daemon's state are left in place.
 .PARAMETER Purge
   Also delete your Burrow app settings (%APPDATA%\Burrow) for the current user.
 .PARAMETER DryRun
@@ -56,16 +63,45 @@ Get-Process -Name 'burrow-ui', 'burrow' -ErrorAction SilentlyContinue |
     }
 
 # Only Burrow's own service names, and only if the program is in this folder.
-# The official VPN and mesh services are never matched.
+# The official VPN and mesh services are never matched. burrow-service stops
+# first (it supervises tailscaled and releases BurrowVpnd), then BurrowVpnd.
 if ($manifest.systemChanges) {
-    foreach ($name in 'burrow-service', 'BurrowService') {
+    $ours = @()
+    foreach ($name in 'burrow-service', 'BurrowService', 'BurrowVpnd') {
         $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
         if ($svc -and $svc.PathName.TrimStart('"').StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-            Invoke-Step "stop and delete the service $name" {
+            $ours += $name
+            Invoke-Step "stop the service $name" {
                 if ($svc.State -ne 'Stopped') { Stop-Service -Name $name -Force }
-                & sc.exe delete $name | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "could not delete service $name" }
             }
+        }
+    }
+
+    $setup = Join-Path $InstallDir 'resources\burrow-mullvad-setup.exe'
+    if ($ours -contains 'BurrowVpnd' -and (Test-Path -LiteralPath $setup -PathType Leaf)) {
+        # Fork's reset-firewall: only Burrow's own WFP GUIDs (patch 0012).
+        Invoke-Step 'remove Burrow VPN Daemon firewall objects (reset-firewall)' {
+            & $setup reset-firewall
+            if ($LASTEXITCODE -ne 0) { throw "reset-firewall failed ($LASTEXITCODE); BurrowVpnd was left registered so it can be retried" }
+        }
+        # A share/lease record means the device is also used by another
+        # install: never log it out or delete it then.
+        $shareRecord = Join-Path $env:ProgramData 'Burrow VPN Daemon\device-share.json'
+        if (Test-Path -LiteralPath $shareRecord) {
+            Write-Host "device-share record present ($shareRecord): the device is kept."
+        }
+        else {
+            Invoke-Step 'remove the VPN device (remove-device, best effort)' {
+                & $setup remove-device
+                if ($LASTEXITCODE -ne 0) { Write-Warning "remove-device failed ($LASTEXITCODE); remove the device from your account page if needed." }
+            }
+        }
+    }
+
+    foreach ($name in $ours) {
+        Invoke-Step "delete the service $name" {
+            & sc.exe delete $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not delete service $name" }
         }
     }
 }
@@ -98,6 +134,24 @@ foreach ($name in $manifest.files) {
     $file = Join-Path $InstallDir $name
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         Invoke-Step "delete $file" { Remove-Item -LiteralPath $file -Force }
+    }
+}
+$resDir = Join-Path $InstallDir 'resources'
+if ($manifest.PSObject.Properties['resourceFiles']) {
+    foreach ($name in $manifest.resourceFiles) {
+        if ($name -ne [IO.Path]::GetFileName($name) -or $name -eq '..') {
+            Write-Warning "skipping unexpected entry in install record: $name"
+            continue
+        }
+        $file = Join-Path $resDir $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            Invoke-Step "delete $file" { Remove-Item -LiteralPath $file -Force }
+        }
+    }
+    if (Test-Path -LiteralPath $resDir) {
+        Invoke-Step "delete $resDir if empty" {
+            if (-not @(Get-ChildItem -LiteralPath $resDir -Force).Count) { Remove-Item -LiteralPath $resDir -Force }
+        }
     }
 }
 Invoke-Step "delete $manifestPath" { Remove-Item -LiteralPath $manifestPath -Force }
