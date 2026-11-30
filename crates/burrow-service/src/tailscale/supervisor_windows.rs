@@ -60,6 +60,14 @@ impl Flavour {
         }
     }
 
+    /// The flavour as a backend capability.
+    pub const fn capability(self) -> burrow_core::backend::TailnetFlavor {
+        match self {
+            Flavour::Kernel => burrow_core::backend::TailnetFlavor::Kernel,
+            Flavour::Userspace => burrow_core::backend::TailnetFlavor::Userspace,
+        }
+    }
+
     /// The tailnet interface this flavour creates (`""` = none).
     pub const fn interface(self) -> &'static str {
         match self {

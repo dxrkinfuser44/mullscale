@@ -372,6 +372,10 @@ fn harness_with(fake: Arc<Fake>) -> Harness {
                 interface: "burrow-test0".into(),
             },
             protected: ProtectedComponents::default(),
+            backend: burrow_core::backend::BackendCapabilities::owned(
+                burrow_core::backend::Os::Windows,
+                burrow_core::backend::TailnetFlavor::Kernel,
+            ),
         },
         deps,
         Store::open(&dir).expect("store"),

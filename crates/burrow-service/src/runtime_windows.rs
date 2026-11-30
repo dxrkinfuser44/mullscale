@@ -446,6 +446,10 @@ async fn run_owned(
                 interface: flavour.interface().to_owned(),
             },
             protected: protected.clone(),
+            backend: burrow_core::backend::BackendCapabilities::owned(
+                burrow_core::backend::Os::Windows,
+                flavour.capability(),
+            ),
         },
         deps,
         store.clone(),

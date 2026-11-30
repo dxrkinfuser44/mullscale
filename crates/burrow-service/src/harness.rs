@@ -17,6 +17,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use burrow_core::backend::{BackendCapabilities, Os};
 use burrow_proto::v1;
 use burrow_proto::v1::burrow_server::Burrow;
 use tokio::sync::{Mutex, mpsc};
@@ -205,6 +206,11 @@ fn state_of(r: &Reading) -> v1::State {
         mesh_integration_enabled: false,
         lockdown_enabled: r.settings.as_ref().is_some_and(|s| s.lockdown_mode),
         notices,
+        backend: Some(burrow_proto::convert::backend_info_to_proto(
+            &BackendCapabilities::harness(if cfg!(windows) { Os::Windows } else { Os::Linux }),
+            r.version.as_deref().unwrap_or_default(),
+            "",
+        )),
         ..Default::default()
     }
 }

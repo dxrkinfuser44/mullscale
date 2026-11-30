@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use burrow_core::backend::{BackendCapabilities, mode_availability};
 use burrow_core::device_share::state::ShareState;
 use burrow_core::mode::{RoutingMode, check_mode_request};
 use burrow_core::orchestrator::{
@@ -38,7 +39,7 @@ use burrow_core::redact::Redactor;
 use burrow_core::split_tunnel::{
     ProtectedComponents, RuleAction, RuleDraft, RuleId, RuleSet, SplitTunnelRule,
 };
-use burrow_proto::convert::block_reason_to_proto;
+use burrow_proto::convert::{backend_info_to_proto, block_reason_to_proto};
 use burrow_proto::v1;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -344,6 +345,8 @@ pub struct DriverConfig {
     pub policy: PolicyParams,
     /// Protected components for split-tunnel validation.
     pub protected: ProtectedComponents,
+    /// What the backend can do; decides which modes may be selected.
+    pub backend: BackendCapabilities,
 }
 
 /// The driver task state.
@@ -1095,9 +1098,17 @@ impl Driver {
         policy::mesh_config_for(mode, &self.cfg.policy, permits)
     }
 
+    /// The backend's capabilities with the current Mode C underlay option.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            c_direct_underlay: self.orch.c_direct_underlay(),
+            ..self.cfg.backend
+        }
+    }
+
     /// Why `mode` with the current underlay option cannot be offered.
     fn unsupported(&self, mode: RoutingMode) -> Option<&'static str> {
-        policy::unsupported_reason(mode, self.orch.c_direct_underlay())
+        mode_availability(mode, &self.capabilities()).refusal()
     }
 
     /// Refuses to select an unsupported mode.
@@ -1894,6 +1905,7 @@ impl Driver {
             active_profile: Some(self.active_profile(self.resolution.as_ref())),
             lockdown_enabled: snap.lockdown_enabled,
             notices,
+            backend: Some(backend_info_to_proto(&self.capabilities(), "", "")),
         }
     }
 
