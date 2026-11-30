@@ -265,6 +265,10 @@ switch ($Phase) {
             Check 'programdata-acl' $false "$dataDir was not created by the MSI"
         }
 
+        # Burrow boots fail-closed (Mode A, lockdown on): once the daemon's
+        # firewall is up the runner is offline until the CLI relaxes it below.
+        # The safety task unblocks if this phase dies in between.
+        Register-Unblock 6
         Start-Service burrow-service
         Check 'burrow-service-running' (Wait-Until { (Get-Service burrow-service).Status -eq 'Running' } 60) "state $((Get-Service burrow-service).Status)"
         Check 'BurrowVpnd-started-by-service' (Wait-Until { (Get-Service BurrowVpnd).Status -eq 'Running' } 120) "state $((Get-Service BurrowVpnd).Status)"
@@ -296,7 +300,17 @@ switch ($Phase) {
         Check 'wfp-no-stock-provider' ($wfp.StockProviders.Count -eq 0 -and $wfp.StockFilters.Count -eq 0) 'Burrow created nothing under the stock Mullvad provider keys'
         Note "burrow providers registered: $(($wfp.BurrowProviders | ForEach-Object { "$($_.Key)=$($_.Name)" }) -join '; ')"
         Check 'tailnetd-not-running-unprotected' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled is not running while the tunnel is not verified (fail-closed)'
-        Check 'runner-online-after-start' (Test-Online) 'starting Burrow (disconnected, lockdown off) does not block traffic'
+        Check 'boot-fail-closed-blocks-traffic' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 60) 'fresh install boots blocking: TCP 1.1.1.1:443 refused'
+        Check 'boot-fail-closed-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider at boot"
+        $r = Burrow mode set C '--confirm-weaker'
+        Note "mode set C exit $($r.Code): $(($r.Out -split "`n")[0])"
+        $r = Burrow lockdown off '--confirm-weaker'
+        Check 'boot-lockdown-off' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
+        Check 'runner-online-after-unblock' (Wait-Until { Test-Online } 90) 'online after lockdown off (disconnected)'
+        $r = Burrow mode set A
+        Note "mode set A exit $($r.Code): $(($r.Out -split "`n")[0])"
+        Check 'runner-online-in-mode-a-unlocked' (Wait-Until { Test-Online } 60) 'online in Mode A, disconnected, lockdown off'
+        Unregister-Unblock
     }
 
     'Block' {
