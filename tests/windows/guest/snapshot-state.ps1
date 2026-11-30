@@ -1,0 +1,175 @@
+<#
+.SYNOPSIS
+  GUEST ONLY. Read-only dump of stock-owned state to JSON.
+.DESCRIPTION
+  Refuses to run unless C:\burrow-test-vm.marker names -VMName and the machine is a
+  Hyper-V guest. Reads only: services, registry, firewall rules, WFP (netsh, read-only),
+  adapters, routes. Writes only the output JSON and temporary netsh XML under OutDir.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$VMName,
+    [Parameter(Mandatory)][string]$OutFile,
+    [string]$StockProviderPattern = '^(Mullvad VPN|Tailscale)',
+    [string[]]$StockServices = @('MullvadVPN', 'Tailscale', 'mullvad-split-tunnel', 'wintun', 'WireGuard', 'wireguard', 'BurrowVpnd')
+)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\BurrowVmGuard.psm1') -Force
+[void](Assert-GuestSide -VMName $VMName)
+
+function Get-ServiceConfig {
+    param([string]$Name)
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    if ($null -eq $svc) {
+        $svc = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $svc) { return $null }
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    $reg = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+    $o = [ordered]@{
+        pathName     = [string]$svc.PathName
+        startMode    = [string]$svc.StartMode
+        serviceType  = [string]$svc.ServiceType
+        startName    = [string]$svc.StartName
+        displayName  = [string]$svc.DisplayName
+        errorControl = [string]$svc.ErrorControl
+    }
+    if ($null -ne $reg) {
+        foreach ($v in 'ImagePath', 'Start', 'Type', 'ErrorControl', 'Group', 'DependOnService') {
+            if ($reg.PSObject.Properties.Name -contains $v) { $o["reg_$v"] = $reg.$v }
+        }
+    }
+    return $o
+}
+
+function Get-RegistryValues {
+    param([string]$Path)
+    $o = [ordered]@{}
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    foreach ($n in ($item.GetValueNames() | Sort-Object)) {
+        $v = $item.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+        if ($v -is [byte[]]) { $v = [System.BitConverter]::ToString($v) }
+        $o[$n] = $v
+    }
+    return $o
+}
+
+# --- services ---
+$services = [ordered]@{}
+foreach ($n in $StockServices) {
+    $c = Get-ServiceConfig -Name $n
+    if ($null -ne $c) { $services[$n] = $c }
+}
+
+# --- NRPT (Tailscale MagicDNS) ---
+$tsKey = 'HKLM:\SOFTWARE\Tailscale IPN'
+$ruleIds = @()
+$ts = Get-ItemProperty -LiteralPath $tsKey -ErrorAction SilentlyContinue
+if ($null -ne $ts -and ($ts.PSObject.Properties.Name -contains 'NRPTRuleIDs')) { $ruleIds = @($ts.NRPTRuleIDs) }
+$policyRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
+$rules = [ordered]@{}
+if (Test-Path -LiteralPath $policyRoot) {
+    foreach ($k in (Get-ChildItem -LiteralPath $policyRoot | Sort-Object PSChildName)) {
+        $rules[$k.PSChildName] = Get-RegistryValues -Path $k.PSPath
+    }
+}
+$nrpt = [ordered]@{ ruleIds = $ruleIds; rules = $rules }
+
+# --- firewall rules by name ---
+$firewall = [ordered]@{}
+$fw = Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -like 'Tailscale*' -or $_.DisplayName -like 'Tailscale*' -or $_.Name -like 'Mullvad*' -or $_.DisplayName -like 'Mullvad*'
+} | Sort-Object Name
+foreach ($r in @($fw)) {
+    $addr = $r | Get-NetFirewallAddressFilter
+    $port = $r | Get-NetFirewallPortFilter
+    $app = $r | Get-NetFirewallApplicationFilter
+    $iface = $r | Get-NetFirewallInterfaceTypeFilter
+    $firewall[$r.Name] = [ordered]@{
+        displayName   = $r.DisplayName
+        enabled       = [string]$r.Enabled
+        direction     = [string]$r.Direction
+        action        = [string]$r.Action
+        profile       = [string]$r.Profile
+        localAddress  = @($addr.LocalAddress)
+        remoteAddress = @($addr.RemoteAddress)
+        protocol      = [string]$port.Protocol
+        localPort     = @($port.LocalPort)
+        remotePort    = @($port.RemotePort)
+        program       = [string]$app.Program
+        interfaceType = [string]$iface.InterfaceType
+    }
+}
+
+# --- WFP, grouped by provider ---
+$tmp = Join-Path ([System.IO.Path]::GetDirectoryName($OutFile)) ('wfp-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+$stateXml = Join-Path $tmp 'state.xml'
+$filtersXml = Join-Path $tmp 'filters.xml'
+& netsh.exe wfp show state file="$stateXml" | Out-Null
+& netsh.exe wfp show filters file="$filtersXml" verbose=on | Out-Null
+
+$providerNames = @{}
+if (Test-Path -LiteralPath $stateXml) {
+    [xml]$sx = Get-Content -LiteralPath $stateXml -Raw
+    foreach ($p in @($sx.SelectNodes('//providers/item'))) {
+        $key = [string]$p.providerKey
+        if ($key) { $providerNames[$key] = [string]$p.displayData.name }
+    }
+}
+$wfpStock = [ordered]@{}
+$wfpOther = [ordered]@{}
+if (Test-Path -LiteralPath $filtersXml) {
+    [xml]$fx = Get-Content -LiteralPath $filtersXml -Raw
+    $byProvider = @{}
+    foreach ($f in @($fx.SelectNodes('//filters/item'))) {
+        $pk = [string]$f.providerKey
+        if (-not $pk) { $pk = '(none)' }
+        if (-not $byProvider.ContainsKey($pk)) { $byProvider[$pk] = [ordered]@{} }
+        $byProvider[$pk][[string]$f.filterKey] = [ordered]@{
+            name        = [string]$f.displayData.name
+            layerKey    = [string]$f.layerKey
+            subLayerKey = [string]$f.subLayerKey
+            action      = [string]$f.action.type
+            weight      = [string]$f.weight.uint64 + [string]$f.weight.uint8 + [string]$f.weight.type
+            flags       = [string]$f.flags.InnerText
+            conditions  = [string]$f.filterCondition.InnerXml
+        }
+    }
+    foreach ($pk in ($byProvider.Keys | Sort-Object)) {
+        $name = if ($providerNames.ContainsKey($pk)) { $providerNames[$pk] } else { '' }
+        $entry = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count; filters = $byProvider[$pk] }
+        if ($name -match $StockProviderPattern -and $name -notmatch 'Burrow') { $wfpStock[$pk] = $entry }
+        else { $wfpOther[$pk] = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count } }
+    }
+    # Stock providers with zero filters still count as stock objects.
+    foreach ($pk in $providerNames.Keys) {
+        $n = $providerNames[$pk]
+        if ($n -match $StockProviderPattern -and $n -notmatch 'Burrow' -and -not $wfpStock.Contains($pk)) {
+            $wfpStock[$pk] = [ordered]@{ name = $n; filterCount = 0; filters = [ordered]@{} }
+        }
+    }
+}
+Remove-Item -LiteralPath $tmp -Recurse -Force
+
+# --- adapters and routes (info only) ---
+$adapters = [ordered]@{}
+foreach ($a in (Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    $adapters[$a.Name] = [ordered]@{ description = $a.InterfaceDescription; status = [string]$a.Status; guid = [string]$a.InterfaceGuid; ifIndex = $a.ifIndex }
+}
+$routes = @(Get-NetRoute -ErrorAction SilentlyContinue | Sort-Object DestinationPrefix, ifIndex | ForEach-Object {
+    '{0} via {1} if {2} metric {3}' -f $_.DestinationPrefix, $_.NextHop, $_.InterfaceAlias, $_.RouteMetric
+})
+
+$snapshot = [ordered]@{
+    meta     = [ordered]@{ vmName = $VMName; taken = (Get-Date).ToString('o'); build = [string][System.Environment]::OSVersion.Version }
+    services = $services
+    nrpt     = $nrpt
+    firewall = $firewall
+    wfp      = [ordered]@{ stock = $wfpStock; other = $wfpOther }
+    adapters = $adapters
+    routes   = $routes
+}
+$snapshot | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $OutFile -Encoding UTF8
+Write-Output "snapshot written: $OutFile"

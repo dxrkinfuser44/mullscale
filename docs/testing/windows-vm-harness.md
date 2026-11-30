@@ -42,7 +42,7 @@ Host-side steps (`tests/windows/host/New-TestVM.ps1`):
 3. `-Phase Prepare`: over PowerShell Direct, writes the marker file, creates
    `C:\burrow-test\`, copies the harness, enables `pktmon` (built in), and sets the
    power plan to never sleep. Then checkpoint `clean-os`.
-4. Install inside the guest by hand (or `-Phase Install` with installers copied in):
+4. Install inside the guest by hand:
    * **Mullvad VPN 2026.5** (stock, from mullvad.net; repeat the matrix with **2026.6**
      using a second checkpoint chain).
    * **Tailscale 1.104.5** (stock MSI), logged in to a throw-away tailnet.
@@ -101,7 +101,7 @@ at the steps that need the stock GUI.
 
 ## 4. Packet capture
 
-`guest/capture.ps1 -Action Start|Stop|Convert`:
+`guest/capture.ps1 -Action Start|Stop|Summarize` (Stop also converts):
 
 * `pktmon filter remove` then `pktmon filter add` for UDP (and, separately, all IP) so
   that the ETL holds every frame of the physical NIC; the NIC is chosen by
