@@ -118,14 +118,27 @@ function Node([System.Xml.XmlNode]$N, [string]$Path) {
     if ($x) { return $x.InnerText.Trim() } else { return '' }
 }
 
+# netsh can write more than one XML document into one file (seen on
+# windows-latest: a second root after </wfpstate>); [xml] then fails with
+# "This document already has a 'DocumentElement' node". Keep the first root.
+function Read-NetshXml([string]$Path) {
+    $raw = Get-Content -LiteralPath $Path -Raw
+    $m = [regex]::Match($raw, '<(?![?!])([A-Za-z_][\w.-]*)')
+    if (-not $m.Success) { throw "no XML root element in $Path" }
+    $close = "</$($m.Groups[1].Value)>"
+    $end = $raw.IndexOf($close, $m.Index)
+    if ($end -lt 0) { throw "no $close in $Path" }
+    return [xml]$raw.Substring(0, $end + $close.Length)
+}
+
 # WFP filters, providers and sublayers (read-only netsh dumps, kept as artifacts).
 function Get-Wfp([string]$Name) {
     $ff = Join-Path $OutDir "wfp-filters-$Name.xml"
     $sf = Join-Path $OutDir "wfp-state-$Name.xml"
     & netsh.exe wfp show filters file="$ff" verbose=on | Out-Null
     & netsh.exe wfp show state file="$sf" | Out-Null
-    [xml]$fx = Get-Content -LiteralPath $ff -Raw
-    [xml]$sx = Get-Content -LiteralPath $sf -Raw
+    $fx = Read-NetshXml $ff
+    $sx = Read-NetshXml $sf
     $filters = @($fx.SelectNodes('//filters/item') | ForEach-Object {
             [pscustomobject]@{
                 Key      = (Node $_ 'filterKey').ToLowerInvariant()
