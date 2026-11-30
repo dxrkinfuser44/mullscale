@@ -27,8 +27,12 @@ Steps 1 and 2 below are done:
   player removed; static, event-driven rendering; background IPC pacing
   (`docs/design/ui/perf.md`).
 
-Still open: steps 3-6 (they need a Windows build box, a Hyper-V VM and a
-Mullvad account).
+Steps 3 and most of 4 now run on a disposable GitHub Windows runner
+(`.github/workflows/windows-e2e.yml`): daemon + MSI build, install, fail-closed,
+side by side with stock Mullvad/Tailscale, uninstall: 101/101 checks pass.
+Results and the bugs this found: `docs/testing/verification-2026-11-30.md`.
+Still open: reviewed daemon digest in `packaging/checksums.toml`, a connected
+tunnel with a real account (L1–L3, Mode A traffic), step 6 features.
 
 
 Read this first when picking the project up again (by hand, or with another

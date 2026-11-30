@@ -26,6 +26,7 @@ burrow-service / burrow CLI from the workspace.
 | Split tunnel refuses tailscaled and the VPN daemon (protected components) | pass |
 | Diagnostics export: no addresses or account data | pass |
 | Mesh routing rules (5200–5203) installed while connecting, withdrawn on disconnect | **failed, fixed by patch 0015** (IPv6 rule → EAFNOSUPPORT on IPv6-less kernels), pass after |
+| Fresh boot blocks; Mode C + `lockdown off` actually unblocks; `lockdown on` re-blocks | **failed** (boot hold kept the daemon locked while status said "lockdown off"), **fixed in burrow-service**, pass after |
 
 Not covered: a connected tunnel (needs a VPN account; the pinned daemon
 cannot use a custom relay, so `tests/linux` cannot run as written — its
@@ -53,10 +54,44 @@ The old UI paused its animations after 30 s idle (CPU then ~1 %); in the
 first 20 s focused it used 48–57 % vs 0.9 % now. First frame: median
 160 ms before, 144 ms after.
 
-## Windows
+## Windows (disposable GitHub runner, real install)
 
-See `.github/workflows/windows-e2e.yml` and `tests/windows/ci/e2e.ps1`
-(disposable GitHub runner): builds the patched daemon, winfw, tailscaled
-and the MSI (CI-only unreviewed-digest switch), installs it, checks the
-service, WFP providers and fail-closed behaviour, then installs stock
-Mullvad VPN and Tailscale next to it and uninstalls Burrow. Results below.
+`.github/workflows/windows-e2e.yml` + `tests/windows/ci/e2e.ps1`: builds the
+patched daemon (winfw, mullvad-setup), fetches tailscaled, builds the MSI
+(CI-only `-AllowUnreviewedForCiTest`), installs it, exercises the service,
+installs stock Mullvad VPN 2026.6 (signature checked) and Tailscale 1.104.5
+(digest checked) next to it, then uninstalls Burrow. Final run 46509246691:
+**101 checks passed, 0 failed.** Highlights:
+
+* MSI: files, services (LocalSystem, manual, not started by the installer),
+  no stock service names, no split-tunnel driver shipped, machine PATH,
+  `%ProgramData%\Burrow` protected DACL (SYSTEM, Administrators).
+* Fresh install boots fail-closed (TCP 1.1.1.1:443 refused); CLI unblocks.
+* Connect without an account: traffic blocked, 30 filters under Burrow's
+  own WFP provider `{4d51a57c-…}` (10 block), none under stock Mullvad's.
+* Lockdown on blocks; lockdown off refused in Mode A; Mode C + off restores.
+* Side by side: all four services run; split-tunnel driver is the stock one;
+  WFP providers and sublayers disjoint; tailnet switches to userspace when
+  stock Tailscale is installed; restarting Burrow changes nothing stock-owned.
+* Arbiter: stock lockdown on → Burrow reports ExternalVpnActive, blocked,
+  tailscaled not started; stock app left Disconnected afterwards.
+* Uninstall: stock services/CLIs/adapter/driver untouched (do-not-disturb
+  diff clean); Burrow services, files, processes, WFP filters, adapters and
+  PATH entry gone; runner online. State dirs are kept by design.
+
+Bugs this found and fixed (all were invisible to unit tests):
+
+1. **Fail-open on every Windows install** (patch 0016): the daemon's API
+   allowed-clients named `mullvad-problem-report.exe`, which Burrow does
+   not ship; WinFw rejected every policy, so nothing was ever blocked.
+2. **Status claimed fail-closed while the daemon could not block**: now
+   published as unknown, not Blocked (test added).
+3. **Lockdown off did not release the boot hold** (both OSes; test added).
+4. MSI shipped the wrong WireGuard/Wintun DLL names.
+5. `burrow-service run` (elevated console) failed with ERROR_INVALID_OWNER:
+   API pipe owner is now SYSTEM or Administrators by context.
+6. Harness: netsh writes multi-document XML; strict-mode null accesses in
+   `guest/snapshot-state.ps1` (also used by the Hyper-V matrix).
+
+Still not verified anywhere: a connected tunnel with a real account (Mode A
+traffic, tailscaled under supervision while protected, device lease L1–L3).
