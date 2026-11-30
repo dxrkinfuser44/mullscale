@@ -126,12 +126,23 @@ function Read-NetshXml([string]$Path) {
     return [xml]$raw.Substring(0, $end + $close.Length)
 }
 
+# Null-safe child text/XML (strict mode throws on absent elements, and
+# netsh omits empty ones such as weight/uint64).
+function XText($Node, [string]$Path) {
+    $n = $Node.SelectSingleNode($Path)
+    if ($n) { return [string]$n.InnerText } else { return '' }
+}
+function XInner($Node, [string]$Path) {
+    $n = $Node.SelectSingleNode($Path)
+    if ($n) { return [string]$n.InnerXml } else { return '' }
+}
+
 $providerNames = @{}
 if (Test-Path -LiteralPath $stateXml) {
     $sx = Read-NetshXml $stateXml
     foreach ($p in @($sx.SelectNodes('//providers/item'))) {
-        $key = [string]$p.providerKey
-        if ($key) { $providerNames[$key] = [string]$p.displayData.name }
+        $key = XText $p 'providerKey'
+        if ($key) { $providerNames[$key] = XText $p 'displayData/name' }
     }
 }
 $wfpStock = [ordered]@{}
@@ -140,17 +151,17 @@ if (Test-Path -LiteralPath $filtersXml) {
     $fx = Read-NetshXml $filtersXml
     $byProvider = @{}
     foreach ($f in @($fx.SelectNodes('//filters/item'))) {
-        $pk = [string]$f.providerKey
+        $pk = XText $f 'providerKey'
         if (-not $pk) { $pk = '(none)' }
         if (-not $byProvider.ContainsKey($pk)) { $byProvider[$pk] = [ordered]@{} }
-        $byProvider[$pk][[string]$f.filterKey] = [ordered]@{
-            name        = [string]$f.displayData.name
-            layerKey    = [string]$f.layerKey
-            subLayerKey = [string]$f.subLayerKey
-            action      = [string]$f.action.type
-            weight      = [string]$f.weight.uint64 + [string]$f.weight.uint8 + [string]$f.weight.type
-            flags       = [string]$f.flags.InnerText
-            conditions  = [string]$f.filterCondition.InnerXml
+        $byProvider[$pk][(XText $f 'filterKey')] = [ordered]@{
+            name        = XText $f 'displayData/name'
+            layerKey    = XText $f 'layerKey'
+            subLayerKey = XText $f 'subLayerKey'
+            action      = XText $f 'action/type'
+            weight      = (XText $f 'weight/uint64') + (XText $f 'weight/uint8') + (XText $f 'weight/type')
+            flags       = XText $f 'flags'
+            conditions  = XInner $f 'filterCondition'
         }
     }
     foreach ($pk in ($byProvider.Keys | Sort-Object)) {
