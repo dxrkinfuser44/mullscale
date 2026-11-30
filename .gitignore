@@ -29,3 +29,6 @@ target
 
 # Local Claude Code settings (target-guard hook lives here)
 /.claude/settings.local.json
+
+# Build/staging output of the Windows packaging scripts
+/dist/
