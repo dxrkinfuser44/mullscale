@@ -8,7 +8,6 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -31,34 +30,93 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::GUID;
 
-use crate::win::{LocalSd, OwnedHandle, open_path, require_owner, token_user_sid, wide};
+use crate::win::{
+    LocalSd, OwnedHandle, open_path, require_owner, sid_to_string, token_user_sid, wide,
+};
+
+/// Whether a directory owned by `owner` may be made the private directory
+/// of a process running as `me`: `SYSTEM`, `Administrators`, or `me` itself
+/// (the service runs as `SYSTEM`, so in production that is the same set).
+/// Any other owner could re-grant itself access after the DACL is set.
+pub fn dir_owner_acceptable(owner: &str, me: &str) -> bool {
+    crate::trusted_owner(owner) || owner == me
+}
 
 /// Makes the existing directory `dir` private: a protected DACL (nothing
 /// inherited from `%ProgramData%`, which lets every user read) granting full
 /// control to `SYSTEM`, `Administrators` and the user this process runs as,
 /// inherited by everything inside. Refuses reparse points (symlinks,
-/// junctions) so the DACL cannot be redirected onto another path.
+/// junctions) and directories whose owner fails [`dir_owner_acceptable`].
+/// The checks and the DACL write use one handle opened without following
+/// reparse points, so the path cannot be swapped in between.
 pub fn protect_dir(dir: &std::path::Path) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-        SetNamedSecurityInfoW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    let not_plain = |m: &std::fs::Metadata| {
-        !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        READ_CONTROL, WRITE_DAC,
     };
-    if not_plain(&std::fs::symlink_metadata(dir)?) {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let m = file.metadata()?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a plain directory (reparse point or file)",
         ));
     }
+    let handle = file.as_raw_handle();
+
+    let mut owner_sid = ptr::null_mut();
+    let mut owner_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle` is valid (owned by `file`, alive) and opened with
+    // READ_CONTROL; the out-pointers are valid; unused ones are null.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut owner_sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(status).unwrap_or(i32::MAX),
+        ));
+    }
+    let owner_sd = LocalSd(owner_sd);
+    if owner_sid.is_null() {
+        return Err(io::Error::other("directory has no owner"));
+    }
+    // `owner_sid` points into `owner_sd`, which is still alive.
+    let owner = sid_to_string(owner_sid)?;
+    drop(owner_sd);
     let me = crate::current_user_sid()?;
+    if !dir_owner_acceptable(&owner, &me) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use {}: owned by {owner}, not SYSTEM, Administrators or {me}",
+                dir.display()
+            ),
+        ));
+    }
+
     let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})");
     let sddl_w = wide(&sddl);
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -86,16 +144,11 @@ pub fn protect_dir(dir: &std::path::Path) -> io::Result<()> {
     {
         return Err(io::Error::other("SDDL produced no DACL"));
     }
-    let path_w: Vec<u16> = dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `path_w` is NUL-terminated and alive; `dacl` is valid (see
-    // above); owner, group and SACL are not changed (null).
+    // SAFETY: `handle` is valid and opened with WRITE_DAC; `dacl` is valid
+    // (see above); owner, group and SACL are not changed (null).
     let status = unsafe {
-        SetNamedSecurityInfoW(
-            path_w.as_ptr(),
+        SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
@@ -105,16 +158,11 @@ pub fn protect_dir(dir: &std::path::Path) -> io::Result<()> {
         )
     };
     drop(sd);
+    drop(file);
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(
             i32::try_from(status).unwrap_or(i32::MAX),
         ));
-    }
-    // Re-checked: a swap between the two checks would have been refused by
-    // the DACL write (which does not follow a reparse point it did not see)
-    // or is caught here.
-    if not_plain(&std::fs::symlink_metadata(dir)?) {
-        return Err(io::Error::other("directory changed while being protected"));
     }
     Ok(())
 }
@@ -226,9 +274,12 @@ impl KillOnCloseJob {
         Ok(Self(JobHandle(job)))
     }
 
-    /// Assigns the (running) child process to the job.
-    pub fn assign(&self, child: &tokio::process::Child) -> io::Result<()> {
-        let Some(process) = child.raw_handle() else {
+    /// Assigns a child that was spawned with [`CREATE_SUSPENDED`] to the job,
+    /// then resumes its threads, so the child never runs an instruction
+    /// outside the job. On any error the child is left suspended (the caller
+    /// must kill it): fail closed.
+    pub fn assign_suspended_and_resume(&self, child: &tokio::process::Child) -> io::Result<()> {
+        let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
             return Err(io::Error::other("child process has already been reaped"));
         };
         // SAFETY: both handles are valid: the job is owned by `self` and the
@@ -236,8 +287,59 @@ impl KillOnCloseJob {
         if unsafe { AssignProcessToJobObject(self.0.0.0, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // `child` holds the process handle, so `pid` cannot be reused while
+        // we enumerate its threads.
+        let resumed = resume_threads_of(pid)?;
+        if resumed == 0 {
+            return Err(io::Error::other("suspended child has no thread to resume"));
+        }
         Ok(())
     }
+}
+
+/// `CREATE_SUSPENDED` process creation flag: the primary thread starts
+/// suspended until [`KillOnCloseJob::assign_suspended_and_resume`].
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Resumes every thread of process `pid`; returns how many were resumed.
+fn resume_threads_of(pid: u32) -> io::Result<usize> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: plain call; the snapshot handle is checked and owned below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let snap = OwnedHandle(snap);
+    let mut entry = THREADENTRY32 {
+        dwSize: u32::try_from(std::mem::size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
+        ..Default::default()
+    };
+    let mut resumed = 0;
+    // SAFETY: `snap.0` is a valid snapshot; `entry` is initialised with its
+    // size as the API requires.
+    let mut more = unsafe { Thread32First(snap.0, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: plain call; a null return is handled below.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let thread = OwnedHandle(thread);
+            // SAFETY: `thread.0` is a valid handle with THREAD_SUSPEND_RESUME.
+            if unsafe { ResumeThread(thread.0) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            resumed += 1;
+        }
+        // SAFETY: as for Thread32First.
+        more = unsafe { Thread32Next(snap.0, &mut entry) } != 0;
+    }
+    Ok(resumed)
 }
 
 /// What [`wfp_provider_filters`] found.
@@ -400,10 +502,25 @@ mod tests {
     }
 
     #[test]
-    fn protect_dir_refuses_files_and_protects_dirs() {
+    fn dir_owner_acceptance() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(dir_owner_acceptable("S-1-5-18", me));
+        assert!(dir_owner_acceptable("S-1-5-32-544", me));
+        assert!(dir_owner_acceptable(me, me));
+        assert!(dir_owner_acceptable("S-1-5-18", "S-1-5-18"));
+        assert!(!dir_owner_acceptable("S-1-5-21-1-2-3-1002", me));
+        assert!(!dir_owner_acceptable("S-1-5-21-1-2-3-1002", "S-1-5-18"));
+        assert!(!dir_owner_acceptable("S-1-1-0", me));
+        assert!(!dir_owner_acceptable("S-1-5-32-545", me));
+        assert!(!dir_owner_acceptable("S-1-5-11", "S-1-5-18"));
+    }
+
+    #[test]
+    fn protect_dir_refuses_files_and_protects_own_dirs() {
         let base =
             std::env::temp_dir().join(format!("burrow-winsys-protect-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
+        // Owned by this user (or Administrators when elevated): accepted.
         protect_dir(&base).unwrap();
         // Still usable by this user.
         std::fs::write(base.join("f"), b"x").unwrap();

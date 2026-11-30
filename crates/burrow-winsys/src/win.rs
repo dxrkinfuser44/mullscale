@@ -236,7 +236,7 @@ pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
     sid_to_string(sid)
 }
 
-fn sid_to_string(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = ptr::null_mut();
     // SAFETY: the SID is valid for this call and `text` is a valid out-pointer.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {

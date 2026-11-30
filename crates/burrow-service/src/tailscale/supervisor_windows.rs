@@ -300,8 +300,7 @@ impl WindowsTailscaledSupervisor {
             crate::persist::ensure_private_dir(dir)
                 .map_err(|e| TailscaledError::Spawn(e.to_string()))?;
         }
-        let mut child = process::spawn(
-            "burrow-tailnetd",
+        let mut child = spawn_in_job(
             &self.cfg.bin,
             &self.cfg.args(),
             &self
@@ -312,11 +311,12 @@ impl WindowsTailscaledSupervisor {
                 .collect::<Vec<_>>(),
         )
         .map_err(|e| TailscaledError::Spawn(e.to_string()))?;
-        if let Err(e) = self.job.assign(&child) {
-            // Without the job the child could outlive the service.
+        if let Err(e) = self.job.assign_suspended_and_resume(&child) {
+            // Fail closed: the child never ran outside the job; kill it.
             process::terminate(&mut child, STOP_GRACE).await;
             return Err(TailscaledError::Spawn(format!("job object: {e}")));
         }
+        forward_output(&mut child);
         let pid = child.id();
         let (stop_tx, mut stop_rx) = oneshot::channel::<oneshot::Sender<bool>>();
         let seq = {
@@ -386,6 +386,103 @@ impl TailscaledControl for WindowsTailscaledSupervisor {
     fn is_running(&self) -> bool {
         let g = self.lock();
         g.running.is_some() || g.lingering
+    }
+}
+
+/// `CREATE_NO_WINDOW`: no console for the child.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Longest child output line kept in memory before it is dropped.
+const MAX_LINE_READ: usize = 64 * 1024;
+/// Longest child output line written to the log (after redaction).
+const MAX_LOG_LINE: usize = 1024;
+
+/// Spawns `bin args` like [`process::spawn`] (scrubbed environment, piped
+/// output) but with `CREATE_SUSPENDED`, so it executes nothing until the
+/// caller has put it in the job and resumed it
+/// ([`burrow_winsys::KillOnCloseJob::assign_suspended_and_resume`]).
+/// Output is forwarded by [`forward_output`] once it runs.
+fn spawn_in_job(
+    bin: &Path,
+    args: &[OsString],
+    env: &[(&str, OsString)],
+) -> std::io::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut path = system_root.clone();
+    path.push(r"\System32");
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .env("SystemRoot", &system_root)
+        .env("windir", &system_root)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW | burrow_winsys::CREATE_SUSPENDED)
+        .kill_on_drop(true);
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        cmd.env("ProgramData", pd);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+}
+
+/// Forwards the child's stdout/stderr, redacted and line-bounded, to the
+/// service log (as [`process::spawn`] does).
+fn forward_output(child: &mut tokio::process::Child) {
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(forward_lines(out));
+    }
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(forward_lines(err));
+    }
+}
+
+async fn forward_lines<R: tokio::io::AsyncRead + Unpin>(r: R) {
+    use tokio::io::AsyncBufReadExt;
+    let redactor = burrow_core::redact::Redactor::for_logs();
+    let mut reader = tokio::io::BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut any = false;
+        loop {
+            let Ok(chunk) = reader.fill_buf().await else {
+                return;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            any = true;
+            let newline = chunk.iter().position(|b| *b == b'\n');
+            let part = &chunk[..newline.unwrap_or(chunk.len())];
+            if !oversized && buf.len() + part.len() <= MAX_LINE_READ {
+                buf.extend_from_slice(part);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+            let used = newline.map_or(chunk.len(), |i| i + 1);
+            reader.consume(used);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+        let text = if oversized {
+            "[oversized line dropped]".to_owned()
+        } else {
+            let line = String::from_utf8_lossy(&buf);
+            let redacted = redactor.redact(line.trim_end_matches('\r')).text;
+            crate::mullvad::bounded(&redacted, MAX_LOG_LINE)
+        };
+        tracing::debug!(target: "burrow_service::child", child = "burrow-tailnetd", "{text}");
     }
 }
 
