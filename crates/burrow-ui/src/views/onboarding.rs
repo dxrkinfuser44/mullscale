@@ -78,6 +78,11 @@ pub fn render(
                     "■",
                     burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT,
                 ),
+                Ok(v1::BlockReason::DeviceShareBlocked) => (
+                    StatusTone::Lockdown,
+                    "■",
+                    crate::state::DEVICE_SHARE_BLOCKED_FALLBACK,
+                ),
                 _ if health == ServiceHealth::Live => {
                     (StatusTone::Neutral, "○", "No problem reported")
                 }

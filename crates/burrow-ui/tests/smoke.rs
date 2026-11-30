@@ -162,7 +162,9 @@ fn ui_strings_do_not_name_third_party_products() {
             let text = std::fs::read_to_string(&path).expect("read source");
             for (n, line) in text.lines().enumerate() {
                 let code = line.trim_start();
-                if code.starts_with("//") {
+                // Device-share policy text must name the provider (the
+                // installed app and its policy); such lines are marked.
+                if code.starts_with("//") || code.contains("// ui-names-provider:") {
                     continue;
                 }
                 // Only the parts inside double quotes.

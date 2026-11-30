@@ -107,6 +107,27 @@ pub enum UiCommand {
         include_ssids: bool,
         include_hostnames: bool,
     },
+    /// Re-read `GetDeviceShareStatus`.
+    RefreshDeviceShare,
+    /// `AdoptDevice` with `from_installed_app` (the UI never handles account
+    /// numbers or device ids typed by the user; manual adopt is CLI-only).
+    /// `acknowledged` is set only by the confirm dialog.
+    AdoptInstalledDevice {
+        acknowledged: bool,
+    },
+    /// `TakeoverDeviceShare`; `device_name` is for the confirm dialog only.
+    /// `expected_device_id` is passed through from the status, never shown.
+    TakeoverDeviceShare {
+        expected_device_id: String,
+        device_name: String,
+        acknowledged: bool,
+    },
+    /// `LeaveDeviceShare` (keeps the device on the account).
+    LeaveDeviceShare {
+        expected_device_id: String,
+        device_name: String,
+        acknowledged: bool,
+    },
 }
 
 impl UiCommand {
@@ -119,6 +140,7 @@ impl UiCommand {
                 | UiCommand::InspectPath { .. }
                 | UiCommand::RunLeakCheck
                 | UiCommand::ExportDiagnostics { .. }
+                | UiCommand::RefreshDeviceShare
         )
     }
 
@@ -143,6 +165,10 @@ impl UiCommand {
             UiCommand::InspectPath { .. } => "Inspect path",
             UiCommand::RunLeakCheck => "Leak check",
             UiCommand::ExportDiagnostics { .. } => "Export diagnostics",
+            UiCommand::RefreshDeviceShare => "Refresh shared device",
+            UiCommand::AdoptInstalledDevice { .. } => "Use installed app's device",
+            UiCommand::TakeoverDeviceShare { .. } => "Take over shared device",
+            UiCommand::LeaveDeviceShare { .. } => "Leave shared device",
         }
     }
 }
@@ -159,6 +185,12 @@ pub enum ConfirmVariant {
     /// Global or per-profile auto-apply on while weaker profiles exist
     /// (client-side gate only).
     EnableAutoApply,
+    /// Adopt the installed Mullvad app's device as a lease.
+    AdoptDevice,
+    /// Take over a stale shared device.
+    TakeoverDevice,
+    /// Leave the shared device.
+    LeaveDevice,
 }
 
 /// Modal confirmation required before any weakening command is sent.
@@ -237,6 +269,60 @@ impl ConfirmWeakerDialog {
                     .to_string(),
             acknowledged: false,
             pending_command: pending,
+        }
+    }
+}
+
+const DEVICE_HEADER: &str = "CONFIRM SHARED DEVICE";
+
+/// Policy notice shown before adopting the installed app's device.
+pub const ADOPT_POLICY_NOTICE: &str = "Burrow will use the device that the installed Mullvad VPN app is signed in with, as a lease. Sharing one device between two apps is not approved by Mullvad. The installed app takes the device back automatically when it reconnects, and Burrow takes it again before its next connect. Your account number is read by the service from the installed app and is never shown here."; // ui-names-provider: device-share policy wording
+
+impl ConfirmWeakerDialog {
+    fn adopt_device() -> Self {
+        Self {
+            variant: ConfirmVariant::AdoptDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: ADOPT_POLICY_NOTICE.to_string(),
+            checkbox_label: "I understand sharing is not approved by Mullvad and the installed app will take the device back when it reconnects.".to_string(), // ui-names-provider: device-share policy wording
+            acknowledged: false,
+            pending_command: UiCommand::AdoptInstalledDevice { acknowledged: true },
+        }
+    }
+
+    fn takeover_device(expected_device_id: String, device_name: String) -> Self {
+        let name = escape_untrusted_text(&device_name);
+        Self {
+            variant: ConfirmVariant::TakeoverDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: format!(
+                "Take over the shared device \"{name}\"? The other system using it will lose the device until it takes it back."
+            ),
+            checkbox_label: format!("Take over \"{name}\"."),
+            acknowledged: false,
+            pending_command: UiCommand::TakeoverDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: true,
+            },
+        }
+    }
+
+    fn leave_device(expected_device_id: String, device_name: String) -> Self {
+        let name = escape_untrusted_text(&device_name);
+        Self {
+            variant: ConfirmVariant::LeaveDevice,
+            title: DEVICE_HEADER.to_string(),
+            body: format!(
+                "Stop using the shared device \"{name}\" on this system? The device stays on your account; Burrow will need a device again before it can connect."
+            ),
+            checkbox_label: format!("Leave \"{name}\"."),
+            acknowledged: false,
+            pending_command: UiCommand::LeaveDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: true,
+            },
         }
     }
 }
@@ -419,6 +505,23 @@ impl CommandGate {
                     unavailable("Choose Exclude or Include first.")
                 }
             }
+            UiCommand::AdoptInstalledDevice { acknowledged: a } if !(a && acknowledged) => Err(
+                GateRejection::NeedsConfirmation(Box::new(ConfirmWeakerDialog::adopt_device())),
+            ),
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: a,
+            } if !(a && acknowledged) => Err(GateRejection::NeedsConfirmation(Box::new(
+                ConfirmWeakerDialog::takeover_device(expected_device_id, device_name),
+            ))),
+            UiCommand::LeaveDeviceShare {
+                expected_device_id,
+                device_name,
+                acknowledged: a,
+            } if !(a && acknowledged) => Err(GateRejection::NeedsConfirmation(Box::new(
+                ConfirmWeakerDialog::leave_device(expected_device_id, device_name),
+            ))),
             other => Ok(other),
         }
     }
@@ -854,6 +957,47 @@ mod tests {
             &c,
         ));
         assert_eq!(d.variant, ConfirmVariant::EnableAutoApply);
+    }
+
+    #[test]
+    fn device_share_actions_always_need_a_confirm_dialog() {
+        let c = ctx(&[]);
+        let d = needs_dialog(CommandGate::prepare(
+            UiCommand::AdoptInstalledDevice { acknowledged: true },
+            &c,
+        ));
+        assert_eq!(d.variant, ConfirmVariant::AdoptDevice);
+        assert!(d.body.contains("not approved by Mullvad")); // ui-names-provider: device-share policy wording
+        assert!(d.body.contains("take"));
+        let mut ok = d.clone();
+        ok.acknowledged = true;
+        assert_eq!(
+            CommandGate::prepare_confirmed(&ok, &c),
+            Ok(UiCommand::AdoptInstalledDevice { acknowledged: true })
+        );
+
+        let t = needs_dialog(CommandGate::prepare(
+            UiCommand::TakeoverDeviceShare {
+                expected_device_id: "secret-id".into(),
+                device_name: "Tidy Owl".into(),
+                acknowledged: true,
+            },
+            &c,
+        ));
+        assert_eq!(t.variant, ConfirmVariant::TakeoverDevice);
+        assert!(t.checkbox_label.contains("Tidy Owl"));
+        assert!(!t.body.contains("secret-id") && !t.checkbox_label.contains("secret-id"));
+
+        let l = needs_dialog(CommandGate::prepare(
+            UiCommand::LeaveDeviceShare {
+                expected_device_id: String::new(),
+                device_name: "Tidy Owl".into(),
+                acknowledged: false,
+            },
+            &c,
+        ));
+        assert_eq!(l.variant, ConfirmVariant::LeaveDevice);
+        assert!(CommandGate::prepare(UiCommand::RefreshDeviceShare, &c).is_ok());
     }
 
     #[test]
