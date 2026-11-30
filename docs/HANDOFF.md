@@ -38,7 +38,7 @@ commit. Merge, then run fmt + clippy + tests:
 | Branch | Content |
 |---|---|
 | `t3/windows-job-spawn-state-owner` | tailscaled spawned suspended into the kill-on-close job; `%ProgramData%\Burrow` owner check |
-| `t3/burrow-ui-device-share-block-reasons` | UI text for `ExternalVpnActive`/`DeviceShareBlocked`, Settings "Shared device" card |
+| `t3/burrow-ui-device-share-block-reasons` | UI text for `ExternalVpnActive`/`DeviceShareBlocked`, Settings "Shared device" card (complete). Review: `tests/smoke.rs` now skips lines tagged `// ui-names-provider:`; `UiCommand` derives `Debug` and would print the device id: give it a redacting `Debug` |
 | `t3/burrow-device-adopt-tests` | AdoptDevice server tests (CLI + arbiter driver tests may be missing) |
 
 ## Next steps toward "fully functional" (in order)
