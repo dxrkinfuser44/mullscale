@@ -4,7 +4,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 $bad = 0
-$files = Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -Include '*.ps1', '*.psm1' | Sort-Object FullName
+$files = @(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File | Where-Object { $_.Extension -in @('.ps1', '.psm1') } | Sort-Object FullName)
 foreach ($f in $files) {
     $tokens = $null; $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
