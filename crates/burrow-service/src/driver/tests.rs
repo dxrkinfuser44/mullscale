@@ -476,6 +476,27 @@ fn blocked(p: &Published) -> bool {
 
 // ---- L7: a failed tailscaled stop is contained ------------------------------
 
+/// Seen on Windows and Linux with the real daemon: after a fresh boot
+/// (disconnected, lockdown on) the boot hold kept the daemon in lockdown
+/// after the user turned lockdown off, while status said "lockdown off".
+#[tokio::test(start_paused = true)]
+async fn lockdown_off_after_boot_releases_the_daemon() {
+    let h = Harness::new(intent(RoutingMode::C, false), Fakes::default());
+    h.daemon_up().await;
+    assert!(h.fakes.w().lockdown, "boot holds the daemon blocked");
+    h.handle
+        .command(Command::UpdateSettings(SettingsPatch {
+            lockdown_enabled: Some(false),
+            confirm_weaker: true,
+            ..SettingsPatch::default()
+        }))
+        .await
+        .expect("lockdown off");
+    h.settle().await;
+    assert!(!h.fakes.w().lockdown, "daemon lockdown follows the setting");
+    assert!(!h.handle.published().state.lockdown_enabled);
+}
+
 #[tokio::test(start_paused = true)]
 async fn stop_failure_keeps_guard_and_lockdown_on_disconnect() {
     // Lockdown off by the user's choice (not possible in Mode A), so only

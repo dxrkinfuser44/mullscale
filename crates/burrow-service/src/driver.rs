@@ -1767,6 +1767,18 @@ impl Driver {
         }
         if p.lockdown_enabled == Some(false) && snap.lockdown_enabled {
             self.feed(Event::LockdownSettingChanged { enabled: false });
+            // The boot hold (Action::HoldMullvadBlocked) exists only for the
+            // lockdown setting while disconnected; release it with the setting
+            // unless something else still needs the block (a tailscaled that
+            // could not be stopped, or a wanted/active connection).
+            let now = self.orch.snapshot();
+            if !now.want_connected
+                && now.phase == Phase::Stopped
+                && !self.stop_failed
+                && !self.contained
+            {
+                self.hold_block = false;
+            }
             self.assert_lockdown().await;
         }
         let mut next = self.settings.clone();
