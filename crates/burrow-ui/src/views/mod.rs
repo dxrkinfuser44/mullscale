@@ -7,7 +7,6 @@ pub mod list;
 pub mod locations;
 pub mod modals;
 pub mod onboarding;
-pub mod onboarding_traces;
 pub mod settings;
 pub mod shell;
 pub mod tailnet;
@@ -26,12 +25,11 @@ use gpui::{
 
 use crate::commands::{CommandGate, GateRejection, UiCommand};
 use crate::forms::{ExitPickerPurpose, ExitPickerState, ProfileFormState, RuleBuilderState};
-use crate::ipc::{IpcServiceHandle, IpcUpdate};
-use crate::metal_player::{MetalContext, metal_slot};
+use crate::ipc::{BACKGROUND_LIVENESS_PROBE, IpcServiceHandle, IpcUpdate};
 use crate::prefs::UiPrefs;
 use crate::state::{
-    AlertAction, AppAction, AppViewModel, Screen, ServiceHealth, SettingsTab, StatusTone,
-    target_mode,
+    AlertAction, AppAction, AppViewModel, STALE_AFTER, Screen, ServiceHealth, SettingsTab,
+    StatusTone, target_mode,
 };
 use crate::text::escape_untrusted_text;
 use crate::theme::{DesignTokens, ResolvedTheme, ThemePalette};
@@ -64,6 +62,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Housekeeping tick while the window is in the background, minimised or
 /// closed to the tray: IPC updates and tray clicks still wake the UI at once.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Staleness threshold while IPC pacing is in the background: two slow
+/// liveness probes plus slack.
+const BACKGROUND_STALE_AFTER: Duration =
+    Duration::from_secs(BACKGROUND_LIVENESS_PROBE.as_secs() * 2 + 5);
 
 /// Global keyboard shortcuts (`screens.md` §2.4).
 pub fn bind_keys(cx: &mut App) {
@@ -120,7 +122,6 @@ pub struct BurrowApp {
     pub ipc: IpcServiceHandle,
     pub tray: TrayController,
     pub inputs: Inputs,
-    pub metal: MetalContext,
     /// Locations / Tailnet list state (selection, expansion, row cache).
     pub lists: list::Lists,
     focus_handle: FocusHandle,
@@ -135,6 +136,11 @@ pub struct BurrowApp {
     last_prefs: UiPrefs,
     last_theme: Option<ResolvedTheme>,
     toast_until: Option<Instant>,
+    /// IPC background pacing is on (window inactive, minimised or closed to
+    /// the tray); see [`BurrowApp::set_background_pacing`].
+    background: bool,
+    /// When the window last returned to the foreground.
+    foreground_since: Option<Instant>,
 }
 
 impl std::fmt::Debug for BurrowApp {
@@ -284,8 +290,10 @@ impl BurrowApp {
             loop {
                 cx.background_executor().timer(delay).await;
                 match this.update_in(cx, |app, window, cx| {
+                    let active = window.is_window_active();
+                    app.set_background_pacing(!active, Instant::now());
                     app.poll(cx);
-                    window.is_window_active()
+                    active
                 }) {
                     Ok(true) => delay = POLL_INTERVAL,
                     Ok(false) => delay = BACKGROUND_POLL_INTERVAL,
@@ -299,14 +307,12 @@ impl BurrowApp {
         let last_prefs = UiPrefs::from_vm(&vm);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
-        let metal = MetalContext::new();
         Self {
             vm,
             tokens,
             ipc,
             tray,
             inputs,
-            metal,
             lists: list::Lists::default(),
             focus_handle,
             _subscriptions: subs,
@@ -318,6 +324,8 @@ impl BurrowApp {
             last_prefs,
             last_theme: None,
             toast_until: None,
+            background: false,
+            foreground_since: None,
         }
     }
 
@@ -349,6 +357,32 @@ impl BurrowApp {
             InputField::RuleLabel => vm.rule_builder.label = value,
             InputField::InspectIp => vm.inspect_ip_input = value,
             InputField::InspectPath => vm.inspect_exec_input = value,
+        }
+    }
+
+    /// Slow the IPC liveness probe and tailnet refresh while the window is
+    /// in the background (the state stream stays open, so real changes still
+    /// arrive at once), widening the staleness threshold to match. Back in
+    /// the foreground, the normal threshold returns once a fresh `State`
+    /// arrived (or one background probe period passed), so a pending slow
+    /// probe never flashes "stale".
+    fn set_background_pacing(&mut self, background: bool, now: Instant) {
+        if background != self.background {
+            self.background = background;
+            self.ipc.set_background(background);
+            if background {
+                self.vm.stale_after = BACKGROUND_STALE_AFTER;
+                self.foreground_since = None;
+            } else {
+                self.foreground_since = Some(now);
+            }
+        }
+        if let Some(since) = self.foreground_since {
+            let fresh = self.vm.last_state_at.is_some_and(|t| t > since);
+            if fresh || now.saturating_duration_since(since) >= BACKGROUND_LIVENESS_PROBE {
+                self.vm.stale_after = STALE_AFTER;
+                self.foreground_since = None;
+            }
         }
     }
 
@@ -782,38 +816,36 @@ impl BurrowApp {
         (*self.tokens.palette(resolved), resolved)
     }
 
+    /// A static metal object `height_px` tall (width from its aspect).
     pub fn render_metal_object(
         &mut self,
-        kind: crate::metal_player::MetalObjectKind,
-        size_px: f32,
+        kind: crate::assets::MetalObjectKind,
+        height_px: f32,
         opacity: f32,
         _window: &Window,
     ) -> AnyElement {
-        metal_slot(&self.metal, kind, size_px, opacity, self.anim_live())
+        let width_px = (height_px * kind.aspect()).round();
+        gpui::img(kind.poster())
+            .flex_none()
+            .w(px(width_px))
+            .h(px(height_px))
+            .opacity(opacity)
+            .into_any_element()
     }
 
     /// Height (logical px) at which `kind` stays crisp: `preferred`, capped
-    /// so the asset's native pixel height maps to at least one texel per
+    /// so the poster's native pixel height maps to at least one texel per
     /// device pixel at the window's scale factor.
     pub fn crisp_metal_height(
         &self,
-        kind: crate::metal_player::MetalObjectKind,
+        _kind: crate::assets::MetalObjectKind,
         preferred: f32,
         window: &Window,
     ) -> f32 {
         let scale = window.scale_factor().max(1.0);
-        self.metal
-            .library
-            .pixel_height(kind)
-            .map_or(preferred, |h| preferred.min(h as f32 / scale))
+        preferred
+            .min(crate::assets::METAL_POSTER_PX / scale)
             .round()
-    }
-
-    /// Animated layers are placed in the overlay unless motion is reduced or
-    /// a modal covers the screen (then static posters are painted inline,
-    /// under the scrim).
-    pub fn anim_live(&self) -> bool {
-        !self.vm.reduced_motion && !self.vm.modal_open()
     }
 }
 
@@ -840,9 +872,6 @@ impl Render for BurrowApp {
         let viewport = window.viewport_size();
         let narrow = viewport.width < px(1180.0);
         let is_onboarding = matches!(self.vm.active_screen, Screen::Onboarding);
-        // Placements are re-recorded by this render's prepaint (see
-        // `views::shell`); a cached replay keeps the previous ones.
-        self.metal.registry.borrow_mut().clear();
 
         // Background is inert (no tab stops) while a modal is open.
         ui::set_background_inert(self.vm.modal_open());
