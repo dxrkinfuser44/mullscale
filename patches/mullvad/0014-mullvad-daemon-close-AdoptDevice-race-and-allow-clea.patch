@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:48:10 +1100
+Subject: [PATCH 14/14] mullvad-daemon: close AdoptDevice race and allow
+ clearing an unusable share record
+
+AdoptDevice race: the handle used to check the preconditions, GET the
+device and PUT a new key outside the account manager actor, and the actor
+only re-checked afterwards. If a login, logout or another adopt ran in
+between, the server key was already replaced but the adoption was refused,
+leaving no install holding the server key. AdoptLease now carries only the
+account number, device id and confirmation; the actor checks the
+preconditions (no share record; a different current device needs
+confirm_remove_current_device), then GETs the device and PUTs the key,
+writes the lease record and switches to the device, all inside one command.
+No other account command can interleave, so a refusal always happens
+before the PUT. This is the simplest correct option: the actor briefly
+waits on two API calls, as it already does for logout. Never POSTs a
+device.
+
+Recovery: LeaveDeviceShare with an empty expected_device_id now removes an
+unusable (corrupt or unknown-mode) device-share.json, but only when
+device.json is logged out or revoked and remove_device_from_account is not
+set. It never calls the API. Every other case still needs the matching id.
+
+Tests: adopt_preconditions_are_enforced,
+unusable_record_clear_only_when_logged_out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-daemon/src/device/mod.rs           | 161 ++++++++++++++++-----
+ mullvad-daemon/src/management_interface.rs |   5 +-
+ 2 files changed, 128 insertions(+), 38 deletions(-)
+
+diff --git a/mullvad-daemon/src/device/mod.rs b/mullvad-daemon/src/device/mod.rs
+index 18e6109c24..0841079cd5 100644
+--- a/mullvad-daemon/src/device/mod.rs
++++ b/mullvad-daemon/src/device/mod.rs
+@@ -428,7 +428,7 @@ enum AccountManagerCommand {
+     #[cfg(target_os = "android")]
+     Delete(ResponseTx<()>),
+     Shutdown(oneshot::Sender<()>),
+-    AdoptLease(PrivateAccountAndDevice, bool, ResponseTx<()>),
++    AdoptLease(AccountNumber, DeviceId, bool, ResponseTx<()>),
+     LeaseRotated(DeviceId, WireguardData, ResponseTx<()>),
+     LeaseRevoked(DeviceId, ResponseTx<()>),
+     ClearLeaseStale(DeviceId, ResponseTx<()>),
+@@ -517,31 +517,15 @@ impl AccountManagerHandle {
+         device_id: DeviceId,
+         confirm_remove_current_device: bool,
+     ) -> Result<(), Error> {
+-        if share_record_present(&self.settings_dir) {
+-            return Err(Error::DeviceShareActive);
+-        }
+-        let current = self.data().await?;
+-        if let Some(current) = current.device()
+-            && current.device.id != device_id
+-            && !confirm_remove_current_device
+-        {
+-            return Err(Error::DeviceLeaseConfirmRequired);
+-        }
+-        let mut device = self
+-            .device_service
+-            .get(account_number.clone(), device_id.clone())
+-            .await?;
+-        let wg_data = self
+-            .device_service
+-            .rotate_key(account_number.clone(), device_id)
+-            .await?;
+-        device.pubkey = wg_data.private_key.public_key();
+-        let data = PrivateAccountAndDevice {
+-            account_number,
+-            device: PrivateDevice::try_from_device(device, wg_data)?,
+-        };
++        // All checks, the key PUT and the switch run inside the actor (one command), so no
++        // other account command can change the state between the checks and the PUT.
+         self.send_command(|tx| {
+-            AccountManagerCommand::AdoptLease(data, confirm_remove_current_device, tx)
++            AccountManagerCommand::AdoptLease(
++                account_number,
++                device_id,
++                confirm_remove_current_device,
++                tx,
++            )
+         })
+         .await
+     }
+@@ -779,13 +763,13 @@ impl AccountManager {
+                             current_api_call.clear();
+                             self.logout(tx).await;
+                         }
+-                        Some(AccountManagerCommand::AdoptLease(data, confirm, tx)) => {
++                        Some(AccountManagerCommand::AdoptLease(account, id, confirm, tx)) => {
+                             if current_api_call.is_logging_in() {
+                                 let _ = tx.send(Err(Error::AccountChange));
+                                 continue;
+                             }
+                             current_api_call.clear();
+-                            let _ = tx.send(self.adopt_lease(data, confirm).await);
++                            let _ = tx.send(self.adopt_lease(account, id, confirm).await);
+                         }
+                         Some(AccountManagerCommand::LeaseRotated(id, wg_data, tx)) => {
+                             current_api_call.clear();
+@@ -1490,22 +1474,40 @@ impl AccountManager {
+ 
+     /// Write the lease record first (so a crash never leaves an unguarded adopted device),
+     /// then switch to the adopted device, then delete the replaced device if confirmed.
++    ///
++    /// Runs entirely inside the actor's serialized command handling: the preconditions are
++    /// checked, the device is fetched and its key replaced (`PUT .../pubkey`, never a new
++    /// device), and the result is persisted, with no other account command interleaved.
+     async fn adopt_lease(
+         &mut self,
+-        data: PrivateAccountAndDevice,
++        account_number: AccountNumber,
++        device_id: DeviceId,
+         confirm_remove_current_device: bool,
+     ) -> Result<(), Error> {
+-        if share_record_present(&self.settings_dir) {
+-            return Err(Error::DeviceShareActive);
+-        }
++        adopt_preconditions(
++            share_record_present(&self.settings_dir),
++            self.data.device().map(|d| &d.device.id),
++            &device_id,
++            confirm_remove_current_device,
++        )?;
+         let old_config = self
+             .data
+             .device()
+-            .filter(|old| old.device.id != data.device.id)
++            .filter(|old| old.device.id != device_id)
+             .cloned();
+-        if old_config.is_some() && !confirm_remove_current_device {
+-            return Err(Error::DeviceLeaseConfirmRequired);
+-        }
++        let mut device = self
++            .device_service
++            .get(account_number.clone(), device_id.clone())
++            .await?;
++        let wg_data = self
++            .device_service
++            .rotate_key(account_number.clone(), device_id)
++            .await?;
++        device.pubkey = wg_data.private_key.public_key();
++        let data = PrivateAccountAndDevice {
++            account_number,
++            device: PrivateDevice::try_from_device(device, wg_data)?,
++        };
+         let record = LeaseRecord::new(data.device.id.clone(), Utc::now());
+         write_lease_record(&self.settings_dir, &record)?;
+         self.set(PrivateDeviceEvent::Login(data)).await?;
+@@ -1556,6 +1558,21 @@ impl AccountManager {
+     }
+ 
+     async fn leave_lease(&mut self, id: DeviceId, remove_device: bool, tx: ResponseTx<()>) {
++        if id.is_empty() {
++            // Recovery path: clear an unusable record on an install with nothing on the server.
++            // Never calls the API.
++            let result = clear_unusable_record_allowed(
++                &read_share_record(&self.settings_dir),
++                &self.data,
++                remove_device,
++            )
++            .and_then(|()| {
++                log::info!("Removing an unusable device share record (logged out, local only)");
++                remove_share_record(&self.settings_dir)
++            });
++            let _ = tx.send(result);
++            return;
++        }
+         let device_matches = self.data.device().map(|d| &d.device.id) == Some(&id);
+         let record_matches = match read_share_record(&self.settings_dir) {
+             ShareRecord::Lease(record) => record.device_id == id,
+@@ -2010,6 +2027,42 @@ mod test {
+     }
+ }
+ 
++/// Preconditions for adopting a leased device. Checked inside the account manager actor.
++fn adopt_preconditions(
++    record_present: bool,
++    current_device: Option<&DeviceId>,
++    target: &DeviceId,
++    confirm_remove_current_device: bool,
++) -> Result<(), Error> {
++    if record_present {
++        return Err(Error::DeviceShareActive);
++    }
++    match current_device {
++        Some(current) if current != target && !confirm_remove_current_device => {
++            Err(Error::DeviceLeaseConfirmRequired)
++        }
++        _ => Ok(()),
++    }
++}
++
++/// `LeaveDeviceShare` without a device id: allowed only to clear an unusable record while
++/// logged out or revoked (no device to delete on the server) and without `remove_device`.
++fn clear_unusable_record_allowed(
++    record: &ShareRecord,
++    state: &PrivateDeviceState,
++    remove_device: bool,
++) -> Result<(), Error> {
++    match record {
++        ShareRecord::Absent => return Err(Error::NoDeviceLease),
++        ShareRecord::Lease(_) => return Err(Error::DeviceLeaseMismatch),
++        ShareRecord::Unusable => {}
++    }
++    if remove_device || state.logged_in() {
++        return Err(Error::DeviceLeaseMismatch);
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod lease_record_io_test {
+     use super::*;
+@@ -2053,4 +2106,42 @@ mod lease_record_io_test {
+         assert!(matches!(read_share_record(&dir), ShareRecord::Absent));
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn adopt_preconditions_are_enforced() {
++        let a: DeviceId = "dev-a".into();
++        let b: DeviceId = "dev-b".into();
++        assert!(matches!(
++            adopt_preconditions(true, None, &a, true),
++            Err(Error::DeviceShareActive)
++        ));
++        assert!(adopt_preconditions(false, None, &a, false).is_ok());
++        assert!(adopt_preconditions(false, Some(&a), &a, false).is_ok());
++        assert!(matches!(
++            adopt_preconditions(false, Some(&b), &a, false),
++            Err(Error::DeviceLeaseConfirmRequired)
++        ));
++        assert!(adopt_preconditions(false, Some(&b), &a, true).is_ok());
++    }
++
++    #[test]
++    fn unusable_record_clear_only_when_logged_out() {
++        let lease = ShareRecord::Lease(LeaseRecord::new("dev-1".into(), Utc::now()));
++        let out = PrivateDeviceState::LoggedOut;
++        let revoked = PrivateDeviceState::Revoked;
++        assert!(clear_unusable_record_allowed(&ShareRecord::Unusable, &out, false).is_ok());
++        assert!(clear_unusable_record_allowed(&ShareRecord::Unusable, &revoked, false).is_ok());
++        assert!(matches!(
++            clear_unusable_record_allowed(&ShareRecord::Unusable, &out, true),
++            Err(Error::DeviceLeaseMismatch)
++        ));
++        assert!(matches!(
++            clear_unusable_record_allowed(&lease, &out, false),
++            Err(Error::DeviceLeaseMismatch)
++        ));
++        assert!(matches!(
++            clear_unusable_record_allowed(&ShareRecord::Absent, &out, false),
++            Err(Error::NoDeviceLease)
++        ));
++    }
+ }
+diff --git a/mullvad-daemon/src/management_interface.rs b/mullvad-daemon/src/management_interface.rs
+index 024bb51e58..d789650f85 100644
+--- a/mullvad-daemon/src/management_interface.rs
++++ b/mullvad-daemon/src/management_interface.rs
+@@ -381,9 +381,8 @@ impl ManagementService for ManagementServiceImpl {
+     ) -> ServiceResult<()> {
+         log::debug!("leave_device_share");
+         let request = request.into_inner();
+-        if request.expected_device_id.is_empty() {
+-            return Err(Status::invalid_argument("expected device id is required"));
+-        }
++        // An empty id is accepted only to clear an unusable record while logged out or
++        // revoked; the daemon enforces that and never calls the API for it.
+         let (tx, rx) = oneshot::channel();
+         self.send_command_to_daemon(DaemonCommand::LeaveDeviceShare(
+             tx,

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:46:12 +1100
-Subject: [PATCH 08/13] mullvad-daemon:
+Subject: [PATCH 08/14] mullvad-daemon:
  SetMeshIntegration/GetMeshIntegrationStatus RPCs and tunnel wiring
 
 Management interface: add SetMeshIntegration(MeshIntegrationSettings)

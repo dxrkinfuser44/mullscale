@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:28:23 +1100
-Subject: [PATCH 07/13] mullvad-types: persisted MeshIntegration setting
+Subject: [PATCH 07/14] mullvad-types: persisted MeshIntegration setting
  (default off)
 
 Add Settings::mesh_integration (mullvad_types::settings::mesh). It is

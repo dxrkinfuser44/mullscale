@@ -24,6 +24,7 @@ the `.patch` files are the reviewable, exported form. Analysis: [`docs/upstream/
   device id without creating a device, take it with a fresh key before connecting, never delete it
   on logout, timed rotation off, and a concurrent-use tripwire (>2 takeovers while connected in
   24 h ⇒ `STALE`, tunnel blocked).
+* `0014`: `AdoptDevice` checks and key PUT run inside the account manager actor (no race); `LeaveDeviceShare` with an empty id clears an unusable record only when logged out/revoked, never calling the API.
 
 ## Building the daemon
 
