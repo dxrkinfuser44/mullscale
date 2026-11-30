@@ -160,8 +160,13 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
             orchestrator: OrchestratorConfig::default(),
             policy: PolicyParams {
                 interface: cfg.tailnet_interface.clone(),
+                target: crate::settings::MeshTarget::Burrow,
             },
             protected: protected.clone(),
+            backend: burrow_core::backend::BackendCapabilities::owned(
+                burrow_core::backend::Os::Linux,
+                burrow_core::backend::TailnetFlavor::Kernel,
+            ),
         },
         deps,
         store.clone(),

@@ -44,14 +44,14 @@ Release builds use `scripts/ci/repro-env.sh` (Linux) or `scripts/ci/repro-env.ps
 ### Windows MSI (`packaging/windows/`): side-by-side owned layout
 - `packaging/windows/burrow.wxs` targets **WiX Toolset v4**. `packaging/windows/build-msi.ps1` verifies checksums, builds with `repro-env.ps1` and `--locked`, and runs `wix build` with `BundleDir` defaulting to `dist\windows`.
 - Staging (`dist\windows\`):
-  - `scripts\build-mullvad-daemon.ps1`: applies `patches/mullvad/*.patch` with `git am` to a throwaway clone of the submodule at `PINNED_REV`, checks prerequisites (rustup + the toolchain/`x86_64-pc-windows-msvc` target upstream pins, MSBuild with MSVC x64 C++ tools via `vswhere`, `$env:PROTOC`, Mullvad's `dist-assets/binaries` with `mullvad-wireguard.dll` and `mullvad-split-tunnel.sys`) and stops with install instructions when one is missing, builds `winfw.dll` (MSBuild) and `mullvad-daemon` + `mullvad-setup` (cargo, release), and stages `burrow-mullvad-daemon.exe`, `burrow-mullvad-setup.exe`, `winfw.dll`, `mullvad-wireguard.dll`, `mullvad-split-tunnel.sys` (staged, not shipped) and an `.attestation`. It installs nothing system-wide. `-ApplyOnly` checks the series only.
+  - `scripts\build-mullvad-daemon.ps1`: applies `patches/mullvad/*.patch` with `git am` to a throwaway clone of the submodule at `PINNED_REV`, checks prerequisites (rustup + the toolchain/`x86_64-pc-windows-msvc` target upstream pins, MSBuild with MSVC x64 C++ tools via `vswhere`, `$env:PROTOC`, Mullvad's `dist-assets/binaries` with `wireguard-nt/wireguard.dll`, `wintun/wintun.dll` and `mullvad-split-tunnel.sys`, plus the `windows/libwfp` and `windows/windows-libraries` submodules winfw needs) and stops with install instructions when one is missing, builds `winfw.dll` (MSBuild) and `mullvad-daemon` + `mullvad-setup` (cargo, release), and stages `burrow-mullvad-daemon.exe`, `burrow-mullvad-setup.exe`, `winfw.dll`, `wireguard.dll`, `wintun.dll`, `mullvad-split-tunnel.sys` (staged, not shipped) and an `.attestation`. It installs nothing system-wide. `-ApplyOnly` checks the series only.
   - `scripts\ci\fetch-tailscaled.ps1`: downloads `tailscale-setup-<version>-amd64.msi` at the Windows pin in `packaging/checksums.toml` (**1.104.5**, must be in `SUPPORTED_TAILSCALE_VERSIONS`), checks `msi_sha256`, extracts with `msiexec /a` (administrative image, nothing installed), checks the Authenticode signature and `sha256` of `tailscaled.exe`, and stages it. It fails on any placeholder digest. The Linux tailscaled pin (`[upstream.tailscaled]`, 1.82.0) is separate and unchanged.
 - Installed layout:
 
   | Path | Contents |
   |---|---|
   | `Program Files\Burrow\` | `burrow-service.exe`, `burrow.exe` (on `PATH`), `burrow-ui.exe` (Start menu), `tailscaled.exe` (burrow-service's default `--tailscaled`: next to its exe), `LICENSE.txt` |
-  | `Program Files\Burrow\resources\` | `burrow-mullvad-daemon.exe`, `burrow-mullvad-setup.exe`, `winfw.dll`, `mullvad-wireguard.dll` (the daemon's resource dir, as patch 0012 expects) |
+  | `Program Files\Burrow\resources\` | `burrow-mullvad-daemon.exe`, `burrow-mullvad-setup.exe`, `winfw.dll`, `wireguard.dll`, `wintun.dll` (the daemon's resource dir, as patch 0012 expects) |
   | `ProgramData\Burrow\` | burrow-service state and tailnetd state; SDDL `O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (SYSTEM and Administrators only, inheritance cut) |
   | `ProgramData\Burrow VPN Daemon\` | created by BurrowVpnd itself (patch 0001): settings, `device-share.json`, logs, cache |
 
@@ -72,5 +72,14 @@ Burrow's installer, uninstaller and dev scripts must never:
 Service matching in `uninstall.ps1` is by Burrow's own names **and** by the binary path being inside the Burrow install folder.
 
 Not verified on a machine: no MSBuild here, so the daemon build, `wix build` and the install/uninstall flows have only been checked by parsing and inspection. The `burrow-mullvad-daemon.exe` digest stays `UNPINNED_REPLACE_WITH_VERIFIED_SHA256`, so `verify-checksums.ps1` (and the MSI build) fail closed until a reviewed build is pinned.
+
+CI test builds only: `.github/workflows/windows-e2e.yml` builds the MSI with
+`build-msi.ps1 -AllowUnreviewedForCiTest`, which passes the same switch to
+`verify-checksums.ps1`. Entries that are still the `UNPINNED_...` placeholder
+are then accepted and their computed digest is printed (`UNREVIEWED: <file>
+(<sha256>)` plus a workflow warning) instead of failing; pinned entries are
+still checked exactly and missing files still fail. The MSI is named
+`burrow-<version>-<target>-UNREVIEWED-CI-TEST.msi`. Never use the switch for a
+release; release builds run without it and fail closed as described above.
 ### Systemd Hardening (`packaging/systemd/burrow-service.service`)
 `burrow-service` runs with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, and `CapabilityBoundingSet` restricted to `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE`, with writable paths limited to `/run/burrow`, `/var/lib/burrow`, and `/var/log/burrow`.

@@ -25,6 +25,7 @@ the `.patch` files are the reviewable, exported form. Analysis: [`docs/upstream/
   on logout, timed rotation off, and a concurrent-use tripwire (>2 takeovers while connected in
   24 h ⇒ `STALE`, tunnel blocked).
 * `0014`: `AdoptDevice` checks and key PUT run inside the account manager actor (no race); `LeaveDeviceShare` with an empty id clears an unusable record only when logged out/revoked, never calling the API.
+* `0015`: Linux: skip IPv6 mesh routing rules when the kernel has no IPv6 (`ipv6.disable=1`); `SetMeshIntegration` failed outright with EAFNOSUPPORT there. Found by running the service against the patched daemon in a network namespace on an IPv6-less kernel.
 
 ## Building the daemon
 

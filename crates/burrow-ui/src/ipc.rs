@@ -9,6 +9,8 @@
 //! offline.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -29,6 +31,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 pub const LIVENESS_PROBE: Duration = Duration::from_secs(2);
 /// Tailnet status / peer list refresh interval (read-only).
 pub const TAILNET_REFRESH: Duration = Duration::from_secs(10);
+/// `GetState` poll interval while the client is in the background
+/// ([`IpcServiceHandle::set_background`]); the state stream stays open, so
+/// real changes still arrive at once.
+pub const BACKGROUND_LIVENESS_PROBE: Duration = Duration::from_secs(10);
+/// Tailnet refresh interval while the client is in the background.
+pub const BACKGROUND_TAILNET_REFRESH: Duration = Duration::from_secs(60);
 /// Per-RPC deadline for unary calls.
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -88,6 +96,7 @@ pub enum IpcUpdate {
     PathInspection(v1::PathInspection),
     LeakReport(v1::LeakCheckReport),
     Diagnostics(v1::DiagnosticsBundle),
+    DeviceShare(v1::DeviceShareStatus),
     /// A command finished successfully (label for a toast).
     CommandOk(&'static str),
     /// A command failed; the service's message is shown verbatim (escaped by
@@ -172,6 +181,7 @@ pub struct IpcServiceHandle {
     updates_rx: mpsc::Receiver<IpcUpdate>,
     wake_rx: Option<tokio_mpsc::UnboundedReceiver<()>>,
     endpoint: IpcEndpoint,
+    background: Arc<AtomicBool>,
 }
 
 impl IpcServiceHandle {
@@ -182,6 +192,8 @@ impl IpcServiceHandle {
         let (wake, wake_rx) = tokio_mpsc::unbounded_channel();
         let updates_tx = UpdateTx { tx, wake };
         let ep = endpoint.clone();
+        let background = Arc::new(AtomicBool::new(false));
+        let pacing = Arc::clone(&background);
 
         let spawned = std::thread::Builder::new()
             .name("burrow-ui-ipc".to_string())
@@ -202,7 +214,7 @@ impl IpcServiceHandle {
                         return;
                     }
                 };
-                rt.block_on(run_ipc_loop(ep, cmd_rx, updates_tx));
+                rt.block_on(run_ipc_loop(ep, cmd_rx, updates_tx, pacing));
             });
         if let Err(err) = spawned {
             tracing::error!("failed to spawn IPC thread: {err}");
@@ -213,7 +225,17 @@ impl IpcServiceHandle {
             updates_rx,
             wake_rx: Some(wake_rx),
             endpoint,
+            background,
         }
+    }
+
+    /// Opt-in slow pacing for a client whose window is hidden: the liveness
+    /// probe drops to [`BACKGROUND_LIVENESS_PROBE`] and the tailnet refresh
+    /// to [`BACKGROUND_TAILNET_REFRESH`] (applied from the next tick).
+    /// Off by default; a client that enables it must widen
+    /// `AppViewModel::stale_after` to match.
+    pub fn set_background(&self, background: bool) {
+        self.background.store(background, Ordering::Relaxed);
     }
 
     pub fn endpoint(&self) -> &IpcEndpoint {
@@ -247,6 +269,7 @@ async fn run_ipc_loop(
     endpoint: IpcEndpoint,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<UiCommand>,
     updates_tx: UpdateTx,
+    background: Arc<AtomicBool>,
 ) {
     let mut backoff = INITIAL_BACKOFF;
     let mut attempt: u32 = 0;
@@ -265,7 +288,7 @@ async fn run_ipc_loop(
                 let mut client = BurrowClient::new(channel)
                     .max_decoding_message_size(burrow_proto::MAX_RESPONSE_BYTES);
                 fetch_snapshot(&mut client, &updates_tx).await;
-                drive_connected_session(&mut client, &mut cmd_rx, &updates_tx).await
+                drive_connected_session(&mut client, &mut cmd_rx, &updates_tx, &background).await
             }
             Err(err) => err,
         };
@@ -326,6 +349,18 @@ async fn fetch_snapshot(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
     refresh_tailnet(client, tx).await;
     refresh_profiles(client, tx).await;
     refresh_rules(client, tx).await;
+    refresh_device_share(client, tx).await;
+}
+
+/// Best effort: older services answer `Unimplemented`; the card then stays
+/// in its "not reported" state.
+async fn refresh_device_share(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
+    if let Ok(resp) = client
+        .get_device_share_status(req(v1::GetDeviceShareStatusRequest {}))
+        .await
+    {
+        let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+    }
 }
 
 async fn refresh_tailnet(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
@@ -366,6 +401,7 @@ async fn drive_connected_session(
     client: &mut BurrowClient<Channel>,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<UiCommand>,
     tx: &UpdateTx,
+    background: &AtomicBool,
 ) -> String {
     let state_stream = match client.subscribe_state(v1::SubscribeStateRequest {}).await {
         Ok(resp) => resp.into_inner(),
@@ -378,10 +414,27 @@ async fn drive_connected_session(
         .map(tonic::Response::into_inner);
     tokio::pin!(state_stream);
 
-    let mut probe = tokio::time::interval(LIVENESS_PROBE);
-    probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut tailnet_tick = tokio::time::interval(TAILNET_REFRESH);
-    tailnet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One-shot timers re-armed after each tick (like `interval` with
+    // `MissedTickBehavior::Delay`, first tick immediate), so the period can
+    // follow `background` without restarting the session.
+    let probe_every = || {
+        if background.load(Ordering::Relaxed) {
+            BACKGROUND_LIVENESS_PROBE
+        } else {
+            LIVENESS_PROBE
+        }
+    };
+    let tailnet_every = || {
+        if background.load(Ordering::Relaxed) {
+            BACKGROUND_TAILNET_REFRESH
+        } else {
+            TAILNET_REFRESH
+        }
+    };
+    let probe = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(probe);
+    let tailnet_tick = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(tailnet_tick);
 
     // Commands run serially, in order, on their own task so a slow RPC
     // (leak check, diagnostics) never stalls the state stream or the
@@ -421,13 +474,17 @@ async fn drive_connected_session(
                 // The event stream is auxiliary; status comes from State.
                 _ => event_stream = None,
             },
-            _ = probe.tick() => {
+            () = &mut probe => {
+                probe.as_mut().reset(tokio::time::Instant::now() + probe_every());
                 match client.get_state(req(v1::GetStateRequest {})).await {
                     Ok(resp) => { let _ = tx.send(IpcUpdate::State(resp.into_inner())); }
                     Err(status) => return describe_status("GetState", &status),
                 }
             }
-            _ = tailnet_tick.tick() => refresh_tailnet(client, tx).await,
+            () = &mut tailnet_tick => {
+                tailnet_tick.as_mut().reset(tokio::time::Instant::now() + tailnet_every());
+                refresh_tailnet(client, tx).await;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     return SHUTDOWN.to_string();
@@ -694,6 +751,47 @@ async fn execute_command(
             let _ = tx.send(IpcUpdate::Diagnostics(resp.into_inner()));
             return Ok(None);
         }
+        UiCommand::RefreshDeviceShare => {
+            let resp = client
+                .get_device_share_status(req(v1::GetDeviceShareStatusRequest {}))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+            return Ok(None);
+        }
+        UiCommand::AdoptInstalledDevice { .. } => {
+            let resp = client
+                .adopt_device(req(v1::AdoptDeviceRequest {
+                    account_number: String::new(),
+                    device_id: String::new(),
+                    confirm_remove_current_device: false,
+                    from_installed_app: true,
+                }))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+        }
+        UiCommand::TakeoverDeviceShare {
+            expected_device_id, ..
+        } => {
+            let resp = client
+                .takeover_device_share(req(v1::TakeoverDeviceShareRequest { expected_device_id }))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+        }
+        UiCommand::LeaveDeviceShare {
+            expected_device_id, ..
+        } => {
+            client
+                .leave_device_share(req(v1::LeaveDeviceShareRequest {
+                    remove_device_from_account: false,
+                    expected_device_id,
+                }))
+                .await
+                .map_err(fail)?;
+            refresh_device_share(client, tx).await;
+        }
     }
     Ok(Some(label))
 }
@@ -714,6 +812,7 @@ mod tests {
     #[test]
     fn liveness_probe_is_faster_than_staleness_threshold() {
         assert!(LIVENESS_PROBE * 2 <= crate::state::STALE_AFTER);
+        assert!(BACKGROUND_LIVENESS_PROBE >= Duration::from_secs(5));
     }
 
     #[test]
@@ -732,6 +831,14 @@ mod tests {
     fn unprivileged_pipe_server_receives_nothing() {
         use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
+        // An elevated test process creates pipes owned by Administrators,
+        // which the client rightly trusts (CI runners are elevated).
+        if burrow_proto::endpoint::process_is_privileged() {
+            eprintln!(
+                "skipped: needs an unelevated process (the pipe owner would be Administrators)"
+            );
+            return;
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

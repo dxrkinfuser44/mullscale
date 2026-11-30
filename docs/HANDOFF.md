@@ -1,4 +1,50 @@
-# Burrow handoff (2026-11-30)
+# Burrow handoff (2026-11-30, updated same day)
+
+## Update: branches merged (`claude/confident-bell-9r7j5v`)
+
+Steps 1 and 2 below are done:
+
+* Merged `t3/windows-job-spawn-state-owner`, `t3/windows-scripts-redact-device-ids`
+  (includes `t3/burrow-ui-device-share-block-reasons`, the run-matrix name
+  fixes and the redacting `UiCommand` Debug), `t3/burrow-device-adopt-tests`,
+  `t3/gitattributes-force-lf-line-endings`, `t3/windows-ci-ps1-parse`,
+  `t3/windows-side-by-side-readme`, `t3/backend-info-mode-availability`,
+  `t3/mesh-target-installed-tailscale`. Fallout fixed (see git log):
+  installed-target refusals now sit in `policy::installed_target_refusal`
+  on top of `burrow_core::backend::mode_availability`; Windows runtime
+  flavour binding; `all_modes` order; CP1252 byte in burrow-core.
+* `third_party/mullvadvpn-app` pointer restored to `PINNED_REV` (the last
+  commit had recorded an unfetchable fork commit).
+* Step 2 checked: `tests/windows/run-matrix.ps1` commands match `burrow --help`
+  and every `packaging/windows/burrow.wxs` source matches what the build and
+  fetch scripts stage.
+* `xattr` 0.2.3 vendored with a one-line fix (`vendor/README.md`): Linux and
+  macOS builds of burrow-ui were broken by libc 0.2.190+.
+* CI runs on `claude/**` pushes, fetches only the needed upstream paths
+  (`scripts/ci/fetch-upstream-sparse.sh`, patched), and has an exploratory
+  macOS job. macOS findings: `docs/design/macos.md`.
+* burrow-ui: all animations, the dither background and the metal frame
+  player removed; static, event-driven rendering; background IPC pacing
+  (`docs/design/ui/perf.md`).
+
+Steps 3 and most of 4 now run on a disposable GitHub Windows runner
+(`.github/workflows/windows-e2e.yml`): daemon + MSI build, install, fail-closed,
+side by side with stock Mullvad/Tailscale, uninstall: 101/101 checks pass.
+Results and the bugs this found: `docs/testing/verification-2026-11-30.md`.
+Linux has the same kind of CI proof: `tests/linux/ci/e2e.sh` runs the patched
+daemon under burrow-service in network namespaces (38 checks). CI, Security
+(cargo-deny), Linux and Windows end-to-end workflows all run on `claude/**`.
+
+Still open, and why:
+* Reviewed daemon digest in `packaging/checksums.toml`: an owner review
+  gate by design (CI builds use `-AllowUnreviewedForCiTest`, which marks the
+  MSI UNREVIEWED-CI-TEST).
+* A connected tunnel (L1–L3, Mode A traffic through the tunnel, tailscaled
+  supervised while protected): needs a VPN account on a test machine.
+* Step 6 product features (Mode B on Windows, Mode D beyond proxy-only,
+  vault sync): unbuilt features, refused with a clear reason today.
+* `tests/linux/tests/0*.sh`: scenario scripts that need a connected relay.
+
 
 Read this first when picking the project up again (by hand, or with another
 agent such as Gemini 4 Hydrogen via Copilot). Design docs it relies on:

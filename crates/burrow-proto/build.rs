@@ -18,6 +18,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             ".burrow.v1.TailnetUpRequest",
             ".burrow.v1.ExportDeviceShareResponse",
             ".burrow.v1.ImportDeviceShareRequest",
+            ".burrow.v1.AdoptDeviceRequest",
+            // These carry device ids: `src/lib.rs` redacts the id field.
+            ".burrow.v1.AccountStatus",
+            ".burrow.v1.DeviceShareStatus",
+            ".burrow.v1.TakeoverDeviceShareRequest",
+            ".burrow.v1.LeaveDeviceShareRequest",
         ])
         .compile_fds(fds)?;
     Ok(())

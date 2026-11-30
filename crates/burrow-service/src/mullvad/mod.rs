@@ -268,6 +268,9 @@ pub struct MeshConfig {
     /// Mode A: `true` (underlay confined to the tunnel). Mode B: `false`
     /// (underlay excluded from the tunnel by the daemon).
     pub underlay_via_tunnel: bool,
+    /// Windows LUID of `interface_name` (0 = none; the fork installs no
+    /// Windows permit without it). Unused on Linux.
+    pub interface_luid: u64,
 }
 
 /// Mesh-integration state reported by the patched daemon.

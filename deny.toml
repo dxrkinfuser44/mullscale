@@ -43,6 +43,13 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
+# NCSA (University of Illinois/NCSA, OSI-approved, permissive and
+# GPL-compatible) for libfuzzer-sys only: pulled in by GPUI through
+# image -> ravif -> rav1e; scoped to that crate rather than allowed globally.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
 # Workspace crates are unpublished; still require a license field.
 [licenses.private]
 ignore = false

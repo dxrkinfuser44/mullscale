@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Burrow patch series <patches@burrow.invalid>
 Date: Fri, 20 Nov 2026 09:33:33 +1100
-Subject: [PATCH 04/14] talpid-routing: fixed tunnel rule priorities and mesh
+Subject: [PATCH 04/16] talpid-routing: fixed tunnel rule priorities and mesh
  routing rules (Linux)
 
 Mesh integration requires a deterministic policy-routing order:

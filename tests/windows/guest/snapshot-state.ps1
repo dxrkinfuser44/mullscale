@@ -11,6 +11,10 @@ param(
     [Parameter(Mandatory)][string]$VMName,
     [Parameter(Mandatory)][string]$OutFile,
     [string]$StockProviderPattern = '^(Mullvad VPN|Tailscale)',
+    # The fork keeps upstream's provider display names ("Mullvad VPN", ...);
+    # only its keys differ (patch 0012). Providers with these keys are
+    # Burrow's, never stock, whatever their name.
+    [string[]]$BurrowProviderKeys = @('{4d51a57c-0461-4bd7-90bb-2581312725a9}', '{897a8343-3e2a-49b2-a1f2-2067994b00a3}'),
     [string[]]$StockServices = @('MullvadVPN', 'Tailscale', 'mullvad-split-tunnel', 'wintun', 'WireGuard', 'wireguard', 'BurrowVpnd')
 )
 $ErrorActionPreference = 'Stop'
@@ -110,43 +114,67 @@ $filtersXml = Join-Path $tmp 'filters.xml'
 & netsh.exe wfp show state file="$stateXml" | Out-Null
 & netsh.exe wfp show filters file="$filtersXml" verbose=on | Out-Null
 
+# netsh can write more than one XML document into one file (seen on
+# windows-latest: a second root after </wfpstate>); keep the first root.
+function Read-NetshXml([string]$Path) {
+    $raw = Get-Content -LiteralPath $Path -Raw
+    $m = [regex]::Match($raw, '<(?![?!])([A-Za-z_][\w.-]*)')
+    if (-not $m.Success) { throw "no XML root element in $Path" }
+    $close = "</$($m.Groups[1].Value)>"
+    $end = $raw.IndexOf($close, $m.Index)
+    if ($end -lt 0) { throw "no $close in $Path" }
+    return [xml]$raw.Substring(0, $end + $close.Length)
+}
+
+# Null-safe child text/XML (strict mode throws on absent elements, and
+# netsh omits empty ones such as weight/uint64).
+function XText($Node, [string]$Path) {
+    $n = $Node.SelectSingleNode($Path)
+    if ($n) { return [string]$n.InnerText } else { return '' }
+}
+function XInner($Node, [string]$Path) {
+    $n = $Node.SelectSingleNode($Path)
+    if ($n) { return [string]$n.InnerXml } else { return '' }
+}
+
 $providerNames = @{}
 if (Test-Path -LiteralPath $stateXml) {
-    [xml]$sx = Get-Content -LiteralPath $stateXml -Raw
+    $sx = Read-NetshXml $stateXml
     foreach ($p in @($sx.SelectNodes('//providers/item'))) {
-        $key = [string]$p.providerKey
-        if ($key) { $providerNames[$key] = [string]$p.displayData.name }
+        $key = XText $p 'providerKey'
+        if ($key) { $providerNames[$key] = XText $p 'displayData/name' }
     }
 }
 $wfpStock = [ordered]@{}
 $wfpOther = [ordered]@{}
 if (Test-Path -LiteralPath $filtersXml) {
-    [xml]$fx = Get-Content -LiteralPath $filtersXml -Raw
+    $fx = Read-NetshXml $filtersXml
     $byProvider = @{}
     foreach ($f in @($fx.SelectNodes('//filters/item'))) {
-        $pk = [string]$f.providerKey
+        $pk = XText $f 'providerKey'
         if (-not $pk) { $pk = '(none)' }
         if (-not $byProvider.ContainsKey($pk)) { $byProvider[$pk] = [ordered]@{} }
-        $byProvider[$pk][[string]$f.filterKey] = [ordered]@{
-            name        = [string]$f.displayData.name
-            layerKey    = [string]$f.layerKey
-            subLayerKey = [string]$f.subLayerKey
-            action      = [string]$f.action.type
-            weight      = [string]$f.weight.uint64 + [string]$f.weight.uint8 + [string]$f.weight.type
-            flags       = [string]$f.flags.InnerText
-            conditions  = [string]$f.filterCondition.InnerXml
+        $byProvider[$pk][(XText $f 'filterKey')] = [ordered]@{
+            name        = XText $f 'displayData/name'
+            layerKey    = XText $f 'layerKey'
+            subLayerKey = XText $f 'subLayerKey'
+            action      = XText $f 'action/type'
+            weight      = (XText $f 'weight/uint64') + (XText $f 'weight/uint8') + (XText $f 'weight/type')
+            flags       = XText $f 'flags'
+            conditions  = XInner $f 'filterCondition'
         }
     }
     foreach ($pk in ($byProvider.Keys | Sort-Object)) {
         $name = if ($providerNames.ContainsKey($pk)) { $providerNames[$pk] } else { '' }
         $entry = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count; filters = $byProvider[$pk] }
-        if ($name -match $StockProviderPattern -and $name -notmatch 'Burrow') { $wfpStock[$pk] = $entry }
+        $burrowKey = $BurrowProviderKeys -contains $pk.ToLowerInvariant()
+        if ($name -match $StockProviderPattern -and $name -notmatch 'Burrow' -and -not $burrowKey) { $wfpStock[$pk] = $entry }
         else { $wfpOther[$pk] = [ordered]@{ name = $name; filterCount = $byProvider[$pk].Count } }
     }
     # Stock providers with zero filters still count as stock objects.
     foreach ($pk in $providerNames.Keys) {
         $n = $providerNames[$pk]
-        if ($n -match $StockProviderPattern -and $n -notmatch 'Burrow' -and -not $wfpStock.Contains($pk)) {
+        if ($n -match $StockProviderPattern -and $n -notmatch 'Burrow' -and -not ($BurrowProviderKeys -contains $pk.ToLowerInvariant()) -and -not $wfpStock.Contains($pk)) {
             $wfpStock[$pk] = [ordered]@{ name = $n; filterCount = 0; filters = [ordered]@{} }
         }
     }

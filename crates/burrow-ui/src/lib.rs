@@ -12,13 +12,10 @@
 //! * [`ui`]: the only module importing `gpui-component`.
 //! * [`views`], [`tray`]: GPUI rendering and the native tray.
 
-pub mod anim_clock;
 pub mod assets;
 pub mod commands;
-pub mod dither_bg;
 pub mod forms;
 pub mod ipc;
-pub mod metal_player;
 pub mod perf;
 pub mod prefs;
 pub mod state;

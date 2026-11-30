@@ -591,6 +591,11 @@ struct SettingsSetArgs {
     quantum_resistant: Option<String>,
     #[arg(long, value_parser = ["on", "off"])]
     daita: Option<String>,
+    /// Which tailscaled the mesh permits serve: Burrow's own, or the
+    /// installed Tailscale app (Windows; Mode A only; applies after a
+    /// service restart).
+    #[arg(long, value_parser = ["burrow", "installed"])]
+    mesh_target: Option<String>,
     #[arg(long)]
     confirm_weaker: bool,
 }
@@ -872,8 +877,102 @@ fn status_json(state: &v1::State) -> Result<Value, CliError> {
             "interface": Value::Null,
             "tailnet_ip": tailnet_ip(tailnet),
             "fwmark": Value::Null
-        }
+        },
+        "backend": state.backend.as_ref().map(backend_json)
     }))
+}
+
+fn backend_kind_name(info: &v1::BackendInfo) -> &'static str {
+    match info.kind() {
+        v1::BackendKind::Owned => "owned",
+        v1::BackendKind::Harness => "harness",
+        v1::BackendKind::Unspecified => "unknown",
+    }
+}
+
+fn tailnet_flavor_name(info: &v1::BackendInfo) -> Option<&'static str> {
+    match info.tailnet_flavor() {
+        v1::TailnetFlavor::Kernel => Some("kernel"),
+        v1::TailnetFlavor::Userspace => Some("userspace"),
+        v1::TailnetFlavor::Unspecified => None,
+    }
+}
+
+fn availability_name(e: &v1::ModeAvailabilityEntry) -> &'static str {
+    match e.availability() {
+        v1::ModeAvailabilityKind::Available => "available",
+        v1::ModeAvailabilityKind::AvailableWithCaveat => "caveat",
+        v1::ModeAvailabilityKind::Refused => "refused",
+        v1::ModeAvailabilityKind::Unspecified => "unknown",
+    }
+}
+
+fn backend_json(info: &v1::BackendInfo) -> Value {
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    json!({
+        "kind": backend_kind_name(info),
+        "vpn_version": non_empty(&info.vpn_version),
+        "mesh_version": non_empty(&info.mesh_version),
+        "tailnet_flavor": tailnet_flavor_name(info),
+        "modes": info.modes.iter().filter_map(|e| {
+            let mode = grpc_mode(e.mode).ok()?;
+            Some(json!({
+                "mode": mode.to_string(),
+                "availability": availability_name(e),
+                "detail": non_empty(&e.detail),
+            }))
+        }).collect::<Vec<_>>()
+    })
+}
+
+/// The backend line and one line per mode.
+fn backend_human(info: &v1::BackendInfo) -> String {
+    let mut line = match info.kind() {
+        v1::BackendKind::Owned => "Backend: Burrow's own daemons".to_owned(),
+        v1::BackendKind::Harness => "Backend: installed VPN and mesh apps (harness)".to_owned(),
+        v1::BackendKind::Unspecified => "Backend: unknown".to_owned(),
+    };
+    if !info.vpn_version.is_empty() {
+        line.push_str(&format!(" | VPN {}", info.vpn_version));
+    }
+    if !info.mesh_version.is_empty() {
+        line.push_str(&format!(" | mesh {}", info.mesh_version));
+    }
+    if let Some(flavor) = tailnet_flavor_name(info) {
+        line.push_str(&format!(" | tailnet {flavor}"));
+    }
+    for e in &info.modes {
+        let Ok(mode) = grpc_mode(e.mode) else {
+            continue;
+        };
+        line.push_str(&format!(
+            "
+  Mode {mode}: {}",
+            availability_name(e)
+        ));
+        if !e.detail.is_empty() {
+            line.push_str(&format!(" ({})", e.detail));
+        }
+    }
+    line
+}
+
+/// Why the service's backend refuses `mode`, if it reported that it does.
+fn mode_refusal(state: &v1::State, mode: RoutingMode) -> Option<String> {
+    let want = v1::RoutingMode::from(mode) as i32;
+    state
+        .backend
+        .as_ref()?
+        .modes
+        .iter()
+        .find(|e| e.mode == want && e.availability() == v1::ModeAvailabilityKind::Refused)
+        .map(|e| {
+            if e.detail.is_empty() {
+                "refused by the service".to_owned()
+            } else {
+                e.detail.clone()
+            }
+        })
 }
 
 fn tailnet_json(status: &v1::TailnetStatus) -> Value {
@@ -893,10 +992,11 @@ fn settings_human(s: &v1::Settings) -> String {
     }
     let on = |b: bool| if b { "on" } else { "off" };
     format!(
-        "lockdown {} | LAN access {} | auto-connect {}",
+        "lockdown {} | LAN access {} | auto-connect {} | mesh target {}",
         on(s.lockdown_enabled),
         on(s.allow_lan),
-        on(s.auto_connect)
+        on(s.auto_connect),
+        mesh_target_name(s.mesh_target)
     )
 }
 
@@ -906,6 +1006,15 @@ fn unmanaged(state: &v1::State) -> bool {
 }
 
 fn state_human(state: &v1::State) -> String {
+    let mut text = state_line(state);
+    if let Some(info) = &state.backend {
+        text.push('\n');
+        text.push_str(&backend_human(info));
+    }
+    text
+}
+
+fn state_line(state: &v1::State) -> String {
     if unmanaged(state) {
         return format!(
             "{} | installed apps, not verified by Burrow | lockdown {}",
@@ -952,8 +1061,18 @@ fn json_settings(s: &v1::Settings) -> Value {
             "hostname": l.hostname
         })),
         "allow_lan": s.allow_lan,
-        "notifications_enabled": s.notifications_enabled
+        "notifications_enabled": s.notifications_enabled,
+        "mesh_target": mesh_target_name(s.mesh_target)
     })
+}
+
+/// CLI name of a wire mesh target.
+fn mesh_target_name(v: i32) -> &'static str {
+    match v1::MeshTarget::try_from(v) {
+        Ok(v1::MeshTarget::Unspecified | v1::MeshTarget::Burrow) => "burrow",
+        Ok(v1::MeshTarget::Installed) => "installed",
+        Err(_) => "unknown",
+    }
 }
 
 fn json_profile(p: &v1::NetworkProfile) -> Value {
@@ -1300,6 +1419,7 @@ fn validate_command(command: &Command) -> Result<(), CliError> {
                 && args.obfuscation.is_none()
                 && args.quantum_resistant.is_none()
                 && args.daita.is_none()
+                && args.mesh_target.is_none()
             {
                 return Err(CliError::invalid(
                     "settings set requires at least one setting",
@@ -1453,6 +1573,17 @@ async fn execute(
                     }
                 },
             )?;
+            let current = client
+                .get_state(v1::GetStateRequest {})
+                .await
+                .map_err(CliError::from_status)?
+                .into_inner();
+            if let Some(why) = mode_refusal(&current, mode) {
+                return Err(CliError::new(
+                    4,
+                    format!("Mode {mode} is not available: {why}"),
+                ));
+            }
             let state = client
                 .set_routing_mode(v1::SetRoutingModeRequest {
                     mode: v1::RoutingMode::from(mode).into(),
@@ -2111,6 +2242,14 @@ async fn execute(
                 args.notifications,
                 "notifications_enabled"
             );
+            if let Some(t) = args.mesh_target.as_deref() {
+                settings.mesh_target = if t == "installed" {
+                    v1::MeshTarget::Installed.into()
+                } else {
+                    v1::MeshTarget::Burrow.into()
+                };
+                mask.push("mesh_target".to_owned());
+            }
             if args.obfuscation.is_some()
                 || args.quantum_resistant.is_some()
                 || args.daita.is_some()
@@ -2456,12 +2595,52 @@ mod tests {
 
     use super::*;
 
+    fn backend_state() -> v1::State {
+        use burrow_core::backend::{BackendCapabilities, Os, TailnetFlavor};
+        v1::State {
+            backend: Some(burrow_proto::convert::backend_info_to_proto(
+                &BackendCapabilities::owned(Os::Windows, TailnetFlavor::Userspace),
+                "2026.6",
+                "",
+            )),
+            target_mode: v1::RoutingMode::A.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_prints_backend_and_modes() {
+        let text = backend_human(backend_state().backend.as_ref().unwrap());
+        assert!(text.starts_with("Backend: Burrow's own daemons | VPN 2026.6 | tailnet userspace"));
+        assert!(text.contains("Mode A: available"));
+        assert!(text.contains("Mode B: refused ("));
+        let json = status_json(&backend_state()).unwrap();
+        assert_eq!(json["backend"]["kind"], "owned");
+        assert_eq!(json["backend"]["modes"][1]["availability"], "refused");
+    }
+
+    #[test]
+    fn refused_mode_has_a_reason() {
+        let state = backend_state();
+        assert!(mode_refusal(&state, RoutingMode::A).is_none());
+        assert!(mode_refusal(&state, RoutingMode::B).is_some_and(|w| !w.is_empty()));
+        assert!(mode_refusal(&v1::State::default(), RoutingMode::B).is_none());
+    }
+
     /// A server run by an unprivileged user must not receive a single byte.
     #[cfg(windows)]
     #[tokio::test]
     async fn unprivileged_pipe_server_receives_nothing() {
         use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
+        // An elevated test process creates pipes owned by Administrators,
+        // which the client rightly trusts (CI runners are elevated).
+        if burrow_proto::endpoint::process_is_privileged() {
+            eprintln!(
+                "skipped: needs an unelevated process (the pipe owner would be Administrators)"
+            );
+            return;
+        }
         let name = format!(r"\\.\pipe\burrow-cli-test-squat-{}", std::process::id());
         let mut server = assert_ok(ServerOptions::new().first_pipe_instance(true).create(&name));
         let result = connect(PathBuf::from(&name), Duration::from_secs(5), false).await;
@@ -2922,9 +3101,17 @@ mod tests {
         }
         async fn adopt_device(
             &self,
-            _: tonic::Request<v1::AdoptDeviceRequest>,
+            request: tonic::Request<v1::AdoptDeviceRequest>,
         ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
-            Err(Status::unimplemented("adopt_device"))
+            let req = request.into_inner();
+            self.record(format!(
+                "adopt:{}:{}:{}:{}",
+                req.account_number,
+                req.device_id,
+                req.from_installed_app,
+                req.confirm_remove_current_device
+            ));
+            Ok(tonic::Response::new(lease_status()))
         }
     }
 
@@ -3522,6 +3709,176 @@ mod tests {
             "1111222233334444"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    fn lease_status() -> v1::DeviceShareStatus {
+        v1::DeviceShareStatus {
+            state: v1::DeviceShareState::Healthy.into(),
+            device_name: "Happy Seagull".into(),
+            device_id: "dev-adopt-1".into(),
+            key_generation: 1,
+            bound_factors: vec!["SMBIOS UUID".into()],
+            guidance: String::new(),
+            lease: true,
+            recent_takeovers: 3,
+        }
+    }
+
+    fn adopt_args(cli: Cli) -> DeviceShareAdoptArgs {
+        match cli.command {
+            Command::Device {
+                command:
+                    DeviceCommand::Share {
+                        command: DeviceShareCommand::Adopt(args),
+                    },
+            } => args,
+            other => panic!("adopt expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn device_share_adopt_argument_parsing() {
+        let args = adopt_args(assert_ok(Cli::try_parse_from([
+            "burrow",
+            "device",
+            "share",
+            "adopt",
+            "--device-id",
+            "dev-adopt-1",
+            "--confirm-remove-current-device",
+        ])));
+        assert_eq!(args.device_id.as_deref(), Some("dev-adopt-1"));
+        assert!(!args.from_installed_app);
+        assert!(args.confirm_remove_current_device);
+
+        let args = adopt_args(assert_ok(Cli::try_parse_from([
+            "burrow",
+            "device",
+            "share",
+            "adopt",
+            "--from-installed-app",
+        ])));
+        assert!(args.from_installed_app);
+        assert!(args.device_id.is_none());
+        assert!(!args.confirm_remove_current_device);
+
+        // Rejected: neither source, both sources, and any way of passing the
+        // account number on the command line.
+        for argv in [
+            &["burrow", "device", "share", "adopt"][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--from-installed-app",
+                "--device-id",
+                "dev-adopt-1",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account",
+                "1111222233334444",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account-number",
+                "1111222233334444",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account-file",
+                "acct.txt",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "1111222233334444",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn device_share_adopt_from_installed_app_sends_no_account() {
+        let (channel, records) = spawn_test_service(RecordingService::default()).await;
+        for argv in [
+            &["burrow", "device", "share", "adopt", "--from-installed-app"][..],
+            &[
+                "burrow",
+                "--json",
+                "device",
+                "share",
+                "adopt",
+                "--from-installed-app",
+                "--confirm-remove-current-device",
+            ][..],
+        ] {
+            let cli = assert_ok(Cli::try_parse_from(argv));
+            assert_ok(validate_command(&cli.command));
+            assert_ok(
+                execute(
+                    cli,
+                    BurrowClient::new(channel.clone()),
+                    Duration::from_secs(2),
+                )
+                .await,
+            );
+        }
+        let recorded = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "adopt:::true:false".to_owned(),
+                "adopt:::true:true".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_share_status_shows_lease_mode_and_recent_takeovers() {
+        let status = lease_status();
+        let human = device_share_status_human(&status);
+        assert!(human.contains("Happy Seagull"), "{human}");
+        assert!(
+            human.contains("mode: lease (3 takeover(s) while connected in the last 24 h)"),
+            "{human}"
+        );
+        let json = json_device_share_status(&status);
+        assert_eq!(json["mode"], "lease");
+        assert_eq!(json["recent_takeovers"], 3);
+        assert_eq!(json["state"], "healthy");
+
+        let plain = v1::DeviceShareStatus {
+            lease: false,
+            recent_takeovers: 0,
+            ..status
+        };
+        assert!(!device_share_status_human(&plain).contains("lease"));
+        assert_eq!(json_device_share_status(&plain)["mode"], "");
     }
 }
 

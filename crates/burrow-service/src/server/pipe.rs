@@ -168,9 +168,15 @@ impl PipeListener {
 }
 
 /// Creates the first pipe instance. Fails if the name already exists, or if
-/// the caller may not make LocalSystem the owner.
+/// the caller is neither LocalSystem nor an elevated administrator (the
+/// owner is SYSTEM or Administrators, see `pipe_owner_sddl_for`).
 pub fn bind(name: &str, public_read: bool) -> io::Result<PipeListener> {
-    PipeListener::with_sddl(name, burrow_winsys::pipe_sddl(public_read), MAX_CONNECTIONS)
+    let me = burrow_winsys::current_user_sid()?;
+    PipeListener::with_sddl(
+        name,
+        burrow_winsys::pipe_sddl_for(&me, public_read),
+        MAX_CONNECTIONS,
+    )
 }
 
 /// Reads the first bytes, then identifies the connection. `None` drops it.
@@ -444,8 +450,15 @@ mod tests {
     #[tokio::test]
     async fn production_bind_needs_a_privileged_creator() {
         let name = format!(r"\\.\pipe\burrow-service-test-prod-{}", std::process::id());
-        // An unprivileged process cannot create a LocalSystem-owned pipe, so
-        // it can never pass the clients' owner check.
-        assert!(bind(&name, false).is_err());
+        // The owner is SYSTEM or Administrators: an unprivileged process
+        // cannot assign either, so it can never pass the clients' owner
+        // check. An elevated one (CI runners, `burrow-service run`) may.
+        if burrow_winsys::current_process_is_privileged().unwrap() {
+            let _listener = bind(&name, false).expect("elevated bind");
+            let client = burrow_winsys::open_pipe_verified(&name).expect("trusted owner");
+            drop(client);
+        } else {
+            assert!(bind(&name, false).is_err());
+        }
     }
 }

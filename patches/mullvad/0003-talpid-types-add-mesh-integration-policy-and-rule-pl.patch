@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Burrow patch series <patches@burrow.invalid>
 Date: Fri, 20 Nov 2026 09:29:55 +1100
-Subject: [PATCH 03/14] talpid-types: add mesh integration policy and rule
+Subject: [PATCH 03/16] talpid-types: add mesh integration policy and rule
  planner
 
 Add talpid_types::net::mesh, describing how a co-located mesh VPN

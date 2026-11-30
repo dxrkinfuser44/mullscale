@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use burrow_core::backend::{BackendCapabilities, mode_availability};
 use burrow_core::device_share::state::ShareState;
 use burrow_core::mode::{RoutingMode, check_mode_request};
 use burrow_core::orchestrator::{
@@ -38,7 +39,7 @@ use burrow_core::redact::Redactor;
 use burrow_core::split_tunnel::{
     ProtectedComponents, RuleAction, RuleDraft, RuleId, RuleSet, SplitTunnelRule,
 };
-use burrow_proto::convert::block_reason_to_proto;
+use burrow_proto::convert::{backend_info_to_proto, block_reason_to_proto};
 use burrow_proto::v1;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -49,7 +50,7 @@ use crate::mullvad::{
 };
 use crate::persist::{INTENT_FILE, PROFILES_FILE, RULES_FILE, SETTINGS_FILE, Store};
 use crate::policy::{self, CheckResult, LiveVerifier, Permits, PolicyParams};
-use crate::settings::{ServiceSettings, rules_doc};
+use crate::settings::{MeshTarget, ServiceSettings, rules_doc};
 use crate::tailscale::{LocalApi, TailnetStatus, TailscaledControl, TailscaledError};
 
 /// Maximum notices kept in the state.
@@ -102,6 +103,8 @@ pub struct SettingsPatch {
     pub allow_lan: Option<bool>,
     /// Notifications.
     pub notifications_enabled: Option<bool>,
+    /// Mesh target (takes effect at the next service start).
+    pub mesh_target: Option<MeshTarget>,
     /// Explicit confirmation for weakening changes.
     pub confirm_weaker: bool,
 }
@@ -344,6 +347,8 @@ pub struct DriverConfig {
     pub policy: PolicyParams,
     /// Protected components for split-tunnel validation.
     pub protected: ProtectedComponents,
+    /// What the backend can do; decides which modes may be selected.
+    pub backend: BackendCapabilities,
 }
 
 /// The driver task state.
@@ -383,6 +388,9 @@ pub struct Driver {
     /// Index of the interface our running tailscaled created; permits are
     /// only ever issued for (and verified against) this one.
     owned_iface: Option<u32>,
+    /// LUID of that interface (Windows; `None` elsewhere). Sent with the
+    /// permits so the fork binds them to exactly this adapter.
+    owned_luid: Option<u64>,
     /// The last tailscaled stop failed: it may still be running. Until a
     /// stop succeeds the mesh policy stays guard-only (never cleared, never
     /// permitting) and lockdown is held.
@@ -470,6 +478,7 @@ impl Driver {
             tunnel: TunnelInfo::unknown(),
             tunnel_up_reported: false,
             owned_iface: None,
+            owned_luid: None,
             stop_failed: false,
             contained: false,
             disconnect_deferred: false,
@@ -722,7 +731,16 @@ impl Driver {
                             return Some(Event::PolicyApplyFailed { generation });
                         }
                     }
+                    match self.bind_luid(&cfg.interface_name).await {
+                        Ok(luid) => self.owned_luid = luid,
+                        Err(why) => {
+                            tracing::error!(%why, "cannot identify the tailnet adapter; failing closed");
+                            self.notice(v1::Severity::Error, "policy_apply_failed", &why);
+                            return Some(Event::PolicyApplyFailed { generation });
+                        }
+                    }
                 }
+                let cfg = self.mesh_config(mode, Permits::Interface);
                 match self.deps.mullvad.set_mesh_integration(Some(cfg)).await {
                     Ok(()) => {
                         if policy::mode_has_permits(mode) {
@@ -857,6 +875,7 @@ impl Driver {
     /// held) and remembered. Returns whether it is stopped.
     async fn stop_tailscaled(&mut self) -> bool {
         self.owned_iface = None;
+        self.owned_luid = None;
         self.tailnet = None;
         match self.deps.tailscaled.stop().await {
             Ok(()) => {
@@ -1092,12 +1111,29 @@ impl Driver {
     }
 
     fn mesh_config(&self, mode: RoutingMode, permits: Permits) -> MeshConfig {
-        policy::mesh_config_for(mode, &self.cfg.policy, permits)
+        let mut cfg = policy::mesh_config_for(mode, &self.cfg.policy, permits);
+        if !cfg.interface_name.is_empty() {
+            cfg.interface_luid = self.owned_luid.unwrap_or(0);
+        }
+        cfg
+    }
+
+    fn installed_target(&self) -> bool {
+        self.cfg.policy.target == MeshTarget::Installed
+    }
+
+    /// The backend's capabilities with the current Mode C underlay option.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            c_direct_underlay: self.orch.c_direct_underlay(),
+            ..self.cfg.backend
+        }
     }
 
     /// Why `mode` with the current underlay option cannot be offered.
     fn unsupported(&self, mode: RoutingMode) -> Option<&'static str> {
-        policy::unsupported_reason(mode, self.orch.c_direct_underlay())
+        policy::installed_target_refusal(mode, self.cfg.policy.target)
+            .or_else(|| mode_availability(mode, &self.capabilities()).refusal())
     }
 
     /// Refuses to select an unsupported mode.
@@ -1128,6 +1164,11 @@ impl Driver {
 
     /// Waits for the tailnet interface name to be free.
     async fn wait_interface_absent(&self) -> Result<(), String> {
+        if self.installed_target() {
+            // The installed app's adapter exists for as long as that app is
+            // installed; it is the permit target, identified by LUID.
+            return Ok(());
+        }
         let name = &self.cfg.policy.interface;
         let deadline = tokio::time::Instant::now() + IFACE_GONE_TIMEOUT;
         loop {
@@ -1140,6 +1181,20 @@ impl Driver {
                 }
                 Some(_) => tokio::time::sleep(IFACE_POLL).await,
             }
+        }
+    }
+
+    /// LUID of the permit target. The installed target requires one (the
+    /// fork installs no Windows permit without it); Burrow's own tailscaled
+    /// uses it where the platform has LUIDs.
+    async fn bind_luid(&self, name: &str) -> Result<Option<u64>, String> {
+        let luid = self.deps.verifier.interface_luid(name).await?;
+        match luid {
+            Some(0) | None if self.installed_target() => Err(format!(
+                "cannot read the LUID of the installed Tailscale adapter {name}"
+            )),
+            Some(0) => Ok(None),
+            other => Ok(other),
         }
     }
 
@@ -1225,9 +1280,17 @@ impl Driver {
             .filter(|n| !n.is_empty())
         {
             let current = self.deps.verifier.interface_index(name).await;
+            let installed = self.installed_target();
             checks.push(match (current, self.owned_iface) {
                 (Ok(Some(now)), Some(ours)) if now == ours && self.deps.tailscaled.is_running() => {
-                    CheckResult::pass("tailnet_interface", format!("{name} is ours"))
+                    CheckResult::pass(
+                        "tailnet_interface",
+                        if installed {
+                            format!("{name} is the installed Tailscale adapter")
+                        } else {
+                            format!("{name} is ours")
+                        },
+                    )
                 }
                 (Err(e), _) => CheckResult::fail("tailnet_interface", e),
                 _ => CheckResult::fail(
@@ -1235,6 +1298,19 @@ impl Driver {
                     format!("{name} is not the interface Burrow's tailscaled created"),
                 ),
             });
+        }
+        if self.installed_target()
+            && let Some(name) = expected
+                .as_ref()
+                .map(|c| c.interface_name.clone())
+                .filter(|n| !n.is_empty())
+        {
+            let live = self.deps.verifier.interface_luid(&name).await;
+            let reported = mesh
+                .as_ref()
+                .map(|m| m.config.as_ref())
+                .map_err(Clone::clone);
+            checks.push(policy::permit_target_check(&name, reported, live));
         }
         checks.extend(self.deps.verifier.check(mode, expected).await);
         checks
@@ -1653,6 +1729,19 @@ impl Driver {
                 "mesh integration follows the routing mode (on in A/B, off in C/D); change the mode instead".into(),
             ));
         }
+        if p.mesh_target == Some(MeshTarget::Installed) {
+            if !cfg!(windows) {
+                return Err(CommandError::FailedPrecondition(
+                    "the installed Tailscale app can be the mesh target only on Windows".into(),
+                ));
+            }
+            if matches!(target_mode, RoutingMode::C | RoutingMode::D)
+                && let Some(why) =
+                    policy::installed_target_refusal(target_mode, MeshTarget::Installed)
+            {
+                return Err(CommandError::FailedPrecondition(why.into()));
+            }
+        }
         if let Some(proto) = &p.protocol {
             proto
                 .validate()
@@ -1678,6 +1767,18 @@ impl Driver {
         }
         if p.lockdown_enabled == Some(false) && snap.lockdown_enabled {
             self.feed(Event::LockdownSettingChanged { enabled: false });
+            // The boot hold (Action::HoldMullvadBlocked) exists only for the
+            // lockdown setting while disconnected; release it with the setting
+            // unless something else still needs the block (a tailscaled that
+            // could not be stopped, or a wanted/active connection).
+            let now = self.orch.snapshot();
+            if !now.want_connected
+                && now.phase == Phase::Stopped
+                && !self.stop_failed
+                && !self.contained
+            {
+                self.hold_block = false;
+            }
             self.assert_lockdown().await;
         }
         let mut next = self.settings.clone();
@@ -1687,6 +1788,9 @@ impl Driver {
         }
         if let Some(v) = p.notifications_enabled {
             next.notifications_enabled = v;
+        }
+        if let Some(t) = p.mesh_target {
+            next.mesh_target = t;
         }
         if let Some(v) = p.allow_lan
             && v != next.allow_lan
@@ -1714,6 +1818,18 @@ impl Driver {
         }
         self.save(SETTINGS_FILE, &next)?;
         self.settings = next;
+        if self.settings.mesh_target == self.cfg.policy.target {
+            self.notices.remove("mesh_target_restart");
+        } else {
+            self.notice(
+                v1::Severity::Warning,
+                "mesh_target_restart",
+                &format!(
+                    "The mesh target \"{}\" takes effect when the Burrow service restarts.",
+                    self.settings.mesh_target.as_str()
+                ),
+            );
+        }
         if policy_inputs_changed {
             self.feed(Event::PolicyInputsChanged);
         }
@@ -1847,13 +1963,14 @@ impl Driver {
             // Lockdown is held regardless of the user's setting.
             protection = v1::ProtectionStatus::Blocked;
         }
-        if self.lockdown_unconfirmed
+        if (self.lockdown_unconfirmed || self.tunnel.blocking_failed)
             && matches!(
                 protection,
                 v1::ProtectionStatus::Blocked | v1::ProtectionStatus::Transitioning
             )
         {
-            // Never claim a block that was not confirmed.
+            // Never claim a block that was not confirmed, nor one the VPN
+            // daemon reports it could not apply (its firewall failed).
             phase = v1::OrchestratorPhase::Unspecified;
             protection = v1::ProtectionStatus::Unspecified;
             block_reason = v1::BlockReason::Unspecified;
@@ -1894,6 +2011,7 @@ impl Driver {
             active_profile: Some(self.active_profile(self.resolution.as_ref())),
             lockdown_enabled: snap.lockdown_enabled,
             notices,
+            backend: Some(backend_info_to_proto(&self.capabilities(), "", "")),
         }
     }
 

@@ -2,7 +2,13 @@
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$StagingDir = "",
-    [string]$Manifest = ""
+    [string]$Manifest = "",
+    # CI test builds only (.github/workflows/windows-e2e.yml): an artifact whose
+    # manifest entry is still the UNPINNED placeholder is accepted and its
+    # computed digest is printed for review instead of failing. Pinned entries
+    # are still checked exactly, and missing files still fail. Never use this
+    # for a release: the result is not a verified build.
+    [switch]$AllowUnreviewedForCiTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +49,7 @@ import tomllib
 manifest_path = pathlib.Path(sys.argv[1])
 target = sys.argv[2]
 staging_dir = pathlib.Path(sys.argv[3])
+allow_unreviewed = len(sys.argv) > 5 and sys.argv[5] == "allow-unreviewed-for-ci-test"
 
 data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
 artifacts = [a for a in data.get("artifacts", []) if a.get("target") == target]
@@ -73,11 +80,6 @@ for entry in artifacts:
     expected = entry["sha256"].strip().lower()
     artifact_path = staging_dir / filename
 
-    if not hex_re.match(expected):
-        print(f"ERROR: {name} ({filename}) has invalid or unpinned sha256: '{entry['sha256']}'", file=sys.stderr)
-        failed = True
-        continue
-
     if not artifact_path.is_file():
         print(f"ERROR: Missing bundled binary: {artifact_path}", file=sys.stderr)
         failed = True
@@ -88,6 +90,18 @@ for entry in artifacts:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     actual = h.hexdigest().lower()
+
+    if not hex_re.match(expected):
+        if allow_unreviewed and expected.startswith("unpinned"):
+            print(
+                f"::warning::CI TEST ONLY, NOT A VERIFIED BUILD: {filename} is unpinned in "
+                f"{manifest_path}; computed sha256 {actual} (review before pinning)"
+            )
+            print(f"UNREVIEWED: {filename} ({actual})")
+            continue
+        print(f"ERROR: {name} ({filename}) has invalid or unpinned sha256: '{entry['sha256']}'", file=sys.stderr)
+        failed = True
+        continue
 
     if actual != expected:
         print(
@@ -105,7 +119,12 @@ if failed:
 '@
 
 $PinnedRev = Join-Path $RepoRoot "docs\upstream\PINNED_REV"
-$pyScript | & $python.Source - $Manifest $Target $StagingDir $PinnedRev
+$pyArgs = @($Manifest, $Target, $StagingDir, $PinnedRev)
+if ($AllowUnreviewedForCiTest) {
+    Write-Warning "-AllowUnreviewedForCiTest: unpinned artifacts are accepted; this is not a release build."
+    $pyArgs += "allow-unreviewed-for-ci-test"
+}
+$pyScript | & $python.Source - @pyArgs
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

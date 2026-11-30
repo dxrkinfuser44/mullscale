@@ -378,8 +378,13 @@ impl Harness {
                 orchestrator: OrchestratorConfig::default(),
                 policy: PolicyParams {
                     interface: IFACE.into(),
+                    target: crate::settings::MeshTarget::Burrow,
                 },
                 protected: ProtectedComponents::default(),
+                backend: burrow_core::backend::BackendCapabilities::owned(
+                    burrow_core::backend::Os::Windows,
+                    burrow_core::backend::TailnetFlavor::Kernel,
+                ),
             },
             deps,
             store,
@@ -470,6 +475,27 @@ fn blocked(p: &Published) -> bool {
 }
 
 // ---- L7: a failed tailscaled stop is contained ------------------------------
+
+/// Seen on Windows and Linux with the real daemon: after a fresh boot
+/// (disconnected, lockdown on) the boot hold kept the daemon in lockdown
+/// after the user turned lockdown off, while status said "lockdown off".
+#[tokio::test(start_paused = true)]
+async fn lockdown_off_after_boot_releases_the_daemon() {
+    let h = Harness::new(intent(RoutingMode::C, false), Fakes::default());
+    h.daemon_up().await;
+    assert!(h.fakes.w().lockdown, "boot holds the daemon blocked");
+    h.handle
+        .command(Command::UpdateSettings(SettingsPatch {
+            lockdown_enabled: Some(false),
+            confirm_weaker: true,
+            ..SettingsPatch::default()
+        }))
+        .await
+        .expect("lockdown off");
+    h.settle().await;
+    assert!(!h.fakes.w().lockdown, "daemon lockdown follows the setting");
+    assert!(!h.handle.published().state.lockdown_enabled);
+}
 
 #[tokio::test(start_paused = true)]
 async fn stop_failure_keeps_guard_and_lockdown_on_disconnect() {
@@ -819,6 +845,27 @@ async fn failed_lockdown_is_not_reported_as_blocked_and_is_retried() {
     assert!(h.fakes.w().lockdown);
 }
 
+/// Seen on Windows: the daemon's firewall policy failed (error state with a
+/// blocking error) while the orchestrator was Blocked. The service must not
+/// publish that as Blocked/fail-closed.
+#[tokio::test(start_paused = true)]
+async fn daemon_blocking_failure_is_not_reported_as_blocked() {
+    let h = Harness::active(RoutingMode::A).await;
+    let mut t = TunnelInfo::unknown();
+    t.kind = TunnelKind::Error;
+    t.blocking_failed = true;
+    assert!(h.handle.send(Input::Daemon(DaemonInput::Tunnel(t))).await);
+    h.wait("blocked", blocked).await;
+    h.settle().await;
+    assert!(h.has_notice("daemon_blocking_failed"));
+    let state = h.handle.published().state.clone();
+    assert_eq!(
+        state.protection,
+        i32::from(v1::ProtectionStatus::Unspecified)
+    );
+    assert_ne!(state.phase, i32::from(v1::OrchestratorPhase::Blocked));
+}
+
 #[tokio::test(start_paused = true)]
 async fn tunnel_connect_waits_until_lockdown_is_confirmed() {
     let fakes = Fakes::default();
@@ -965,6 +1012,48 @@ async fn external_vpn_appearing_blocks_and_stops_tailscaled() {
     let w = h.fakes.w();
     assert!(!w.ts_running && w.lockdown);
     assert!(w.mesh.as_ref().is_none_or(|m| m.interface_name.is_empty()));
+    assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
+}
+
+/// End to end through `coexist::watch`: the arbiter flips clear → active
+/// while Active, then back to clear.
+#[tokio::test(start_paused = true)]
+async fn watched_arbiter_flip_blocks_then_recovers() {
+    let h = Harness::with_arbiter(intent(RoutingMode::A, false), Fakes::default());
+    tokio::spawn(crate::coexist::watch(
+        Arc::new(h.fakes.clone()),
+        h.handle.clone(),
+    ));
+    h.daemon_up().await;
+    h.connect().await;
+    h.wait_phase(Phase::Active).await;
+    assert!(h.fakes.w().ts_running);
+
+    h.fakes.w().log.clear();
+    h.fakes.w().external_active = true;
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::ExternalVpnActive,
+    ))
+    .await;
+    h.settle().await;
+    {
+        let w = h.fakes.w();
+        assert!(w.log.iter().any(|l| l == "arbiter:probe"), "{:?}", w.log);
+        assert!(!w.ts_running && w.lockdown, "{:?}", w.log);
+        assert!(w.mesh.as_ref().is_none_or(|m| m.interface_name.is_empty()));
+        assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
+    }
+    assert!(h.has_notice("external_vpn_active"));
+    assert!(h.handle.published().snapshot.want_connected);
+
+    // Clear again: the next poll re-runs the pipeline back to Active.
+    h.fakes.w().log.clear();
+    h.fakes.w().external_active = false;
+    h.wait_phase(Phase::Active).await;
+    assert!(!h.has_notice("external_vpn_active"));
+    let w = h.fakes.w();
+    assert!(w.ts_running && w.lockdown, "{:?}", w.log);
+    assert!(w.log.iter().any(|l| l == "ts:start"), "{:?}", w.log);
     assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
 }
 

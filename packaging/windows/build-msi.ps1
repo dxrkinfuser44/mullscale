@@ -3,7 +3,11 @@ param(
     [string]$ProductVersion = "0.1.0",
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$BundleDir = "",
-    [string]$OutputMsi = ""
+    [string]$OutputMsi = "",
+    # CI test builds only: passed to verify-checksums.ps1, which then accepts
+    # artifacts that are still unpinned in packaging/checksums.toml (it prints
+    # their digests). The default MSI name says so. Never for a release.
+    [switch]$AllowUnreviewedForCiTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,10 +17,11 @@ if ([string]::IsNullOrWhiteSpace($BundleDir)) {
     $BundleDir = Join-Path $RepoRoot "dist\windows"  # staged by scripts\build-mullvad-daemon.ps1 and scripts\ci\fetch-tailscaled.ps1
 }
 if ([string]::IsNullOrWhiteSpace($OutputMsi)) {
-    $OutputMsi = Join-Path $RepoRoot "target\release\burrow-$ProductVersion-$Target.msi"
+    $suffix = if ($AllowUnreviewedForCiTest) { "-UNREVIEWED-CI-TEST" } else { "" }
+    $OutputMsi = Join-Path $RepoRoot "target\release\burrow-$ProductVersion-$Target$suffix.msi"
 }
 
-& (Join-Path $RepoRoot "scripts\ci\verify-checksums.ps1") -Target $Target -StagingDir $BundleDir
+& (Join-Path $RepoRoot "scripts\ci\verify-checksums.ps1") -Target $Target -StagingDir $BundleDir -AllowUnreviewedForCiTest:$AllowUnreviewedForCiTest
 if ($LASTEXITCODE -ne 0) {
     throw "Bundled binary checksum verification failed."
 }

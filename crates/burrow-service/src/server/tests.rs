@@ -120,6 +120,10 @@ struct Fake {
     logged_in: AtomicBool,
     share_unsupported: AtomicBool,
     shared: AtomicBool,
+    /// When set, `adopt_device` fails with this daemon message.
+    adopt_error: std::sync::Mutex<Option<String>>,
+    /// Device id of the last `adopt_device` call.
+    adopted: std::sync::Mutex<Option<String>>,
 }
 
 fn ready<'a, T: Send + 'a>(v: T) -> BoxFut<'a, T> {
@@ -291,6 +295,26 @@ impl MullvadControl for Fake {
         self.shared.store(false, Ordering::SeqCst);
         ok()
     }
+    fn adopt_device(
+        &self,
+        _account: SecretString,
+        device_id: String,
+        _confirm_remove_current_device: bool,
+    ) -> BoxFut<'_, Result<crate::mullvad::share_ext::DaemonShareStatus, MullvadError>> {
+        if let Some(msg) = self.adopt_error.lock().unwrap().clone() {
+            return ready(Err(MullvadError::Rejected(msg)));
+        }
+        *self.adopted.lock().unwrap() = Some(device_id.clone());
+        ready(Ok(crate::mullvad::share_ext::DaemonShareStatus {
+            state: burrow_core::device_share::state::ShareState::Healthy,
+            device_name: "Happy Seagull".into(),
+            device_id,
+            key_generation: 1,
+            bound_factors: vec!["SMBIOS UUID".into()],
+            lease: true,
+            recent_takeovers: 2,
+        }))
+    }
 }
 
 impl TailscaledControl for Fake {
@@ -370,8 +394,13 @@ fn harness_with(fake: Arc<Fake>) -> Harness {
             orchestrator: OrchestratorConfig::default(),
             policy: PolicyParams {
                 interface: "burrow-test0".into(),
+                target: crate::settings::MeshTarget::Burrow,
             },
             protected: ProtectedComponents::default(),
+            backend: burrow_core::backend::BackendCapabilities::owned(
+                burrow_core::backend::Os::Windows,
+                burrow_core::backend::TailnetFlavor::Kernel,
+            ),
         },
         deps,
         Store::open(&dir).expect("store"),
@@ -804,4 +833,265 @@ async fn serves_grpc_over_the_pipe_with_the_connection_role() {
         .await;
     assert!(matches!(code(listed), None | Some(Code::PermissionDenied)));
     drop(driver);
+}
+
+/// `AdoptDevice` checks the hardware identity before its arguments; hosts
+/// without readable SMBIOS cannot run the argument tests.
+fn smbios_available() -> bool {
+    let ok = crate::share::read_local_smbios_factors().is_ok();
+    if !ok {
+        eprintln!("skipping: SMBIOS hardware identity unavailable on this host");
+    }
+    ok
+}
+
+const ACCOUNT: &str = "1111222233334444";
+
+fn adopt(account: &str, device_id: &str, from_installed_app: bool) -> v1::AdoptDeviceRequest {
+    v1::AdoptDeviceRequest {
+        account_number: account.into(),
+        device_id: device_id.into(),
+        from_installed_app,
+        confirm_remove_current_device: false,
+    }
+}
+
+struct InstalledApp(Result<(&'static str, &'static str), &'static str>);
+
+impl crate::coexist::InstalledDeviceSource for InstalledApp {
+    fn installed_device(&self) -> BoxFut<'_, Result<(SecretString, String), MullvadError>> {
+        ready(match self.0 {
+            Ok((account, id)) => Ok((SecretString::new(account.into()), id.into())),
+            Err(m) => Err(MullvadError::Unavailable(m.into())),
+        })
+    }
+}
+
+fn no_share_record(store: &Store) -> bool {
+    matches!(
+        crate::share::load_share_record(store),
+        crate::share::ShareRecordPresence::Missing
+    )
+}
+
+#[tokio::test]
+async fn adopt_device_is_operator_only() {
+    let fake = Arc::new(Fake::default());
+    let h = harness_with(fake.clone());
+    let err = h
+        .service
+        .adopt_device(reader(adopt(ACCOUNT, "dev-adopt-1", false)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert!(fake.adopted.lock().unwrap().is_none());
+    assert!(no_share_record(&h.service.store));
+}
+
+#[tokio::test]
+async fn adopt_device_rejects_invalid_arguments() {
+    if !smbios_available() {
+        return;
+    }
+    let fake = Arc::new(Fake::default());
+    let h = harness_with(fake.clone());
+    let s = &h.service;
+    let long = "d".repeat(129);
+    for id in ["", "   ", long.as_str()] {
+        assert_eq!(
+            code(s.adopt_device(operator(adopt(ACCOUNT, id, false))).await),
+            Some(Code::InvalidArgument),
+            "device_id {id:?}"
+        );
+    }
+    assert!(fake.adopted.lock().unwrap().is_none());
+    assert!(no_share_record(&s.store));
+
+    // A bad account number is rejected without echoing it back.
+    let err = s
+        .adopt_device(operator(adopt("not-an-account", "dev-adopt-1", false)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(!err.message().contains("not-an-account"));
+
+    // from_installed_app takes neither an account nor a device id.
+    for (account, id) in [(ACCOUNT, ""), ("", "dev-adopt-1"), (ACCOUNT, "dev-adopt-1")] {
+        let err = s
+            .adopt_device(operator(adopt(account, id, true)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{account:?} {id:?}");
+        assert!(!err.message().contains(ACCOUNT));
+    }
+    assert!(fake.adopted.lock().unwrap().is_none());
+
+    // Exactly 128 bytes is still accepted.
+    let max = "d".repeat(128);
+    s.adopt_device(operator(adopt(ACCOUNT, &max, false)))
+        .await
+        .unwrap();
+    assert_eq!(fake.adopted.lock().unwrap().as_deref(), Some(max.as_str()));
+}
+
+#[tokio::test]
+async fn adopt_from_installed_app_needs_a_source() {
+    if !smbios_available() {
+        return;
+    }
+    let fake = Arc::new(Fake::default());
+    let h = harness_with(fake.clone());
+    let err = h
+        .service
+        .adopt_device(operator(adopt("", "", true)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(fake.adopted.lock().unwrap().is_none());
+    assert!(no_share_record(&h.service.store));
+}
+
+#[tokio::test]
+async fn adopt_from_installed_app_uses_its_device() {
+    if !smbios_available() {
+        return;
+    }
+    let fake = Arc::new(Fake::default());
+    let Harness {
+        service,
+        driver,
+        _dir,
+    } = harness_with(fake.clone());
+    let service =
+        service.with_installed_app(Arc::new(InstalledApp(Ok((ACCOUNT, "dev-installed")))));
+    let st = service
+        .adopt_device(operator(adopt("", "", true)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(st.lease);
+    assert_eq!(st.device_id, "dev-installed");
+    assert_eq!(
+        fake.adopted.lock().unwrap().as_deref(),
+        Some("dev-installed")
+    );
+    drop(driver);
+
+    let fake = Arc::new(Fake::default());
+    let Harness {
+        service,
+        driver,
+        _dir,
+    } = harness_with(fake.clone());
+    let service = service.with_installed_app(Arc::new(InstalledApp(Err("app not running"))));
+    let err = service
+        .adopt_device(operator(adopt("", "", true)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(fake.adopted.lock().unwrap().is_none());
+    assert!(no_share_record(&service.store));
+    drop(driver);
+}
+
+#[tokio::test]
+async fn adopt_device_persists_a_lease_record_and_hides_ids_from_readers() {
+    if !smbios_available() {
+        return;
+    }
+    let fake = Arc::new(Fake::default());
+    let h = harness_with(fake.clone());
+    let s = &h.service;
+    let st = s
+        .adopt_device(operator(adopt(
+            "1111 2222-3333 4444",
+            " dev-adopt-1 ",
+            false,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(st.state, v1::DeviceShareState::Healthy as i32);
+    assert!(st.lease);
+    assert_eq!(st.recent_takeovers, 2);
+    assert_eq!(st.device_id, "dev-adopt-1");
+    assert_eq!(fake.adopted.lock().unwrap().as_deref(), Some("dev-adopt-1"));
+
+    let crate::share::ShareRecordPresence::Present(rec) = crate::share::load_share_record(&s.store)
+    else {
+        panic!("share record expected");
+    };
+    assert!(rec.lease);
+    assert_eq!(rec.device_id, "dev-adopt-1");
+    // The account number is never persisted.
+    for entry in std::fs::read_dir(&h._dir.0).unwrap().flatten() {
+        if entry.path().is_file() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&bytes).contains(ACCOUNT));
+        }
+    }
+
+    // A read-only peer's adopt response would hide the id too.
+    let ro = share_status_to_proto(
+        crate::mullvad::share_ext::DaemonShareStatus {
+            state: burrow_core::device_share::state::ShareState::Healthy,
+            device_name: "Happy Seagull".into(),
+            device_id: "dev-adopt-1".into(),
+            key_generation: 1,
+            bound_factors: Vec::new(),
+            lease: true,
+            recent_takeovers: 2,
+        },
+        Role::ReadOnly,
+    );
+    assert!(ro.device_id.is_empty());
+    assert!(ro.device_name.is_empty());
+    assert!(ro.lease);
+    assert_eq!(ro.recent_takeovers, 2);
+
+    // Status after adopting: operators see the device, readers do not.
+    fake.shared.store(true, Ordering::SeqCst);
+    let ro = s
+        .get_device_share_status(reader(v1::GetDeviceShareStatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ro.device_id.is_empty());
+    assert!(ro.device_name.is_empty());
+    let op = s
+        .get_device_share_status(operator(v1::GetDeviceShareStatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!op.device_id.is_empty());
+}
+
+#[tokio::test]
+async fn adopt_device_scrubs_the_account_number_from_daemon_errors() {
+    if !smbios_available() {
+        return;
+    }
+    let spaced = "1111 2222 3333 4444";
+    let dashed = "1111-2222-3333-4444";
+    for input in [ACCOUNT, spaced, dashed] {
+        for echoed in [ACCOUNT, spaced, dashed] {
+            let fake = Arc::new(Fake::default());
+            *fake.adopt_error.lock().unwrap() =
+                Some(format!("account {echoed} has no device dev-adopt-1"));
+            let h = harness_with(fake.clone());
+            let err = h
+                .service
+                .adopt_device(operator(adopt(input, "dev-adopt-1", false)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            let digits: String = err.message().chars().filter(char::is_ascii_digit).collect();
+            assert!(
+                !digits.contains(ACCOUNT),
+                "account leaked for input {input:?}, echo {echoed:?}: {}",
+                err.message()
+            );
+            assert!(no_share_record(&h.service.store));
+        }
+    }
 }

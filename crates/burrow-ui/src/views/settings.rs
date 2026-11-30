@@ -8,20 +8,20 @@ use burrow_proto::convert::{optional_routing_mode_from_proto, protocol_settings_
 use burrow_proto::v1;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled,
-    Window, div, px,
+    AnyElement, Context, Div, Hsla, IntoElement, ParentElement, PathPromptOptions, SharedString,
+    Styled, Window, div, px,
 };
 
+use crate::assets::MetalObjectKind;
 use crate::commands::{REASON_D_DEFAULT, UiCommand};
 use crate::forms::{
     Availability, ExitPickerPurpose, HOST_PATH_FLAVOR, MAX_RULES, ProfileFormState,
 };
-use crate::metal_player::MetalObjectKind;
 use crate::state::{
     AppAction, RuleFilter, SecuritySummary, SettingsTab, StatusBadge, StatusTone,
-    current_network_row, default_settings, egress_badge, exit_node_display, identity_badge,
-    profile_mode_badge, protocol_summary, rule_action_badge, rule_selector_text,
-    split_tunnel_banner, target_mode,
+    current_network_row, default_settings, device_share_state_label, device_share_tone,
+    egress_badge, exit_node_display, identity_badge, profile_mode_badge, protocol_summary,
+    rule_action_badge, rule_selector_text, split_tunnel_banner, target_mode,
 };
 use crate::text::escape_untrusted_text;
 use crate::theme::{ThemeMode, ThemePalette, radius, space};
@@ -97,6 +97,8 @@ fn general(
             "Settings not reported by burrow-service yet; controls are disabled.",
         ));
     }
+
+    col = col.child(shared_device(app, palette, enabled, window, cx));
 
     // Routing modes need Burrow's own services.
     if crate::state::unmanaged(&app.vm.service_state) {
@@ -288,16 +290,6 @@ fn general(
             move |this, _, _, cx| this.dispatch_action(AppAction::SetThemeMode(m), cx),
         ));
     }
-    let rm = ui::toggle(
-        "set-reduced-motion",
-        "Reduced motion",
-        app.vm.reduced_motion,
-        palette,
-        true,
-        window,
-        cx,
-        |this, _, _, cx| this.dispatch_action(AppAction::ToggleReducedMotion, cx),
-    );
     let hc = ui::toggle(
         "set-high-contrast",
         "High-contrast focus ring",
@@ -312,14 +304,7 @@ fn general(
         ui::card(palette)
             .child(ui::label_mono(palette, "APPEARANCE & ACCESSIBILITY"))
             .child(themes)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(space::SM))
-                    .child(rm)
-                    .child(hc),
-            ),
+            .child(div().flex().flex_row().gap(px(space::SM)).child(hc)),
     );
 
     // Service & updates.
@@ -481,6 +466,126 @@ fn general(
             }),
     )
     .into_any_element()
+}
+
+/// "Shared device" card (dual-boot device share, `dual-boot-device.md` §9).
+/// Shows the device name, never its id; account numbers are never handled
+/// here (adopting from the installed app is the only adopt path in the UI).
+fn shared_device(
+    app: &BurrowApp,
+    palette: &ThemePalette,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut Context<'_, BurrowApp>,
+) -> Div {
+    let mut card = ui::card(palette).child(ui::label_mono(palette, "SHARED DEVICE"));
+    let Some(ds) = app.vm.device_share.clone() else {
+        return card.child(ui::muted(
+            palette,
+            "Shared device status not reported by burrow-service.",
+        ));
+    };
+    let state = v1::DeviceShareState::try_from(ds.state).unwrap_or_default();
+    let shared = !matches!(
+        state,
+        v1::DeviceShareState::NotShared | v1::DeviceShareState::Unspecified
+    );
+    let badge = StatusBadge::new(
+        "■",
+        device_share_state_label(ds.state),
+        device_share_tone(ds.state),
+    );
+    card = card.child(widgets::badge(palette, &badge));
+    let name = escape_untrusted_text(ds.device_name.trim());
+    if shared && !name.is_empty() {
+        card = card.child(ui::muted(palette, format!("Device: {name}")));
+    }
+    if shared {
+        card = card.child(ui::muted(
+            palette,
+            if ds.lease {
+                "Held as a lease: Burrow takes the device before every connect."
+            } else {
+                "Held permanently by this system."
+            },
+        ));
+        card = card.child(ui::muted(
+            palette,
+            format!(
+                "Takeovers while connected (last 24 h): {}",
+                ds.recent_takeovers
+            ),
+        ));
+    }
+    let guidance = ds.guidance.trim();
+    if !guidance.is_empty() {
+        card = card.child(ui::message(
+            palette,
+            device_share_tone(ds.state),
+            escape_untrusted_text(guidance),
+        ));
+    }
+
+    let mut actions = div().flex().flex_row().flex_wrap().gap(px(space::SM));
+    actions = actions.child(ui::button(
+        "device-adopt",
+        "Use the installed Mullvad app's device", // ui-names-provider: device-share policy wording
+        palette,
+        ButtonKind::Secondary,
+        enabled,
+        window,
+        cx,
+        |this, _, w, cx| {
+            this.send_command(
+                UiCommand::AdoptInstalledDevice {
+                    acknowledged: false,
+                },
+                w,
+                cx,
+            );
+        },
+    ));
+    if state == v1::DeviceShareState::Stale {
+        let (id, nm) = (ds.device_id.clone(), ds.device_name.clone());
+        actions = actions.child(ui::button(
+            "device-takeover",
+            "Take over…",
+            palette,
+            ButtonKind::Secondary,
+            enabled,
+            window,
+            cx,
+            move |this, _, w, cx| {
+                let cmd = UiCommand::TakeoverDeviceShare {
+                    expected_device_id: id.clone(),
+                    device_name: nm.clone(),
+                    acknowledged: false,
+                };
+                this.send_command(cmd, w, cx);
+            },
+        ));
+    }
+    if shared {
+        let (id, nm) = (ds.device_id.clone(), ds.device_name.clone());
+        actions = actions.child(ui::button(
+            "device-leave",
+            "Leave…",
+            palette,
+            ButtonKind::Ghost,
+            enabled,
+            window,
+            cx,
+            move |this, _, w, cx| {
+                let cmd = UiCommand::LeaveDeviceShare {
+                    expected_device_id: id.clone(),
+                    device_name: nm.clone(),
+                    acknowledged: false,
+                };
+                this.send_command(cmd, w, cx);
+            },
+        ));
+    }
+    card.child(actions)
 }
 
 // ---------------------------------------------------------------------------

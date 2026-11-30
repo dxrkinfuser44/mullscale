@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: build <build@localhost>
 Date: Sun, 29 Nov 2026 17:51:10 +1100
-Subject: [PATCH 10/14] build: fix Linux compile errors in mesh wiring and
+Subject: [PATCH 10/16] build: fix Linux compile errors in mesh wiring and
  device-share uninstall guard
 
 ---

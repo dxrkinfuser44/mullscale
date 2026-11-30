@@ -196,6 +196,20 @@ fn connection_token(pipe: &NamedPipeServer) -> io::Result<OwnedHandle> {
     opened
 }
 
+/// Whether this process runs as SYSTEM or with the Administrators group
+/// enabled: the same test a pipe owner must pass to be trusted. Pipes this
+/// process creates are then owned by a trusted principal, so tests that
+/// need an untrusted server skip when this is true (elevated CI runners).
+pub fn current_process_is_privileged() -> io::Result<bool> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo handle; `token` is a valid
+    // out-pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    token_is_privileged(&OwnedHandle(token))
+}
+
 fn token_is_privileged(token: &OwnedHandle) -> io::Result<bool> {
     let system = well_known(WinLocalSystemSid)?;
     let admins = well_known(WinBuiltinAdministratorsSid)?;
@@ -236,7 +250,7 @@ pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
     sid_to_string(sid)
 }
 
-fn sid_to_string(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = ptr::null_mut();
     // SAFETY: the SID is valid for this call and `text` is a valid out-pointer.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
@@ -445,6 +459,11 @@ mod tests {
 
     #[tokio::test]
     async fn unprivileged_server_is_refused_and_receives_nothing() {
+        // Elevated, this process's pipes have a trusted owner (CI runners).
+        if current_process_is_privileged().unwrap() {
+            eprintln!("skipped: needs an unelevated process");
+            return;
+        }
         let name = unique("squat");
         let mut server = create_pipe(&name, OWNER_ONLY, true, 2).unwrap();
         let err = open_pipe_verified(&name).unwrap_err();
@@ -471,7 +490,11 @@ mod tests {
         let err = create_pipe(&name, &dacl, false, 4).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         let mut client = open_pipe(&name).unwrap();
-        assert!(!trusted_owner(&pipe_owner_sid(&client).unwrap()));
+        // The owner is this process: untrusted unless it runs elevated.
+        assert_eq!(
+            trusted_owner(&pipe_owner_sid(&client).unwrap()),
+            current_process_is_privileged().unwrap()
+        );
         server.connect().await.unwrap();
         client.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];

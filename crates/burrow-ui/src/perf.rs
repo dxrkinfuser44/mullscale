@@ -1,6 +1,6 @@
 //! Opt-in render counters (`BURROW_UI_PERF=1`): once per second, prints how
 //! often each layer rendered and how long the main view's render took, so
-//! the effect of view caching and animation pacing can be measured.
+//! the effect of view caching and event-driven rendering can be measured.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,19 +14,9 @@ pub enum Counter {
     AppRenderMicros,
     /// `AppShell::render` (one per presented frame, roughly).
     ShellRender,
-    /// Backdrop dither textures generated.
-    DitherGenerated,
-    /// Animation-overlay frames with something animating.
-    OverlayFrames,
 }
 
-static COUNTERS: [AtomicU64; 5] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static COUNTERS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -71,7 +61,7 @@ pub fn spawn_reporter() {
             let renders = take(Counter::AppRender);
             let micros = take(Counter::AppRenderMicros);
             eprintln!(
-                "[perf] shell/s={} app_render/s={} app_render_avg_ms={:.2} dither_gen/s={} overlay_anim_frames/s={}",
+                "[perf] shell/s={} app_render/s={} app_render_avg_ms={:.2}",
                 take(Counter::ShellRender),
                 renders,
                 if renders > 0 {
@@ -79,8 +69,6 @@ pub fn spawn_reporter() {
                 } else {
                     0.0
                 },
-                take(Counter::DitherGenerated),
-                take(Counter::OverlayFrames),
             );
         }
     });

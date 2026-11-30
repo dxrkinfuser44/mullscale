@@ -88,7 +88,7 @@ impl MeshIntegrationSettings {
                 underlay_fwmask: c.underlay_fwmask,
                 tailnet_route_table: c.tailnet_route_table,
                 underlay_via_tunnel: c.underlay_via_tunnel,
-                interface_luid: 0,
+                interface_luid: c.interface_luid,
             },
         }
     }
@@ -122,6 +122,7 @@ impl MeshIntegrationSettings {
             underlay_fwmask: self.underlay_fwmask,
             tailnet_route_table: self.tailnet_route_table,
             underlay_via_tunnel: self.underlay_via_tunnel,
+            interface_luid: self.interface_luid,
         }))
     }
 }
@@ -157,6 +158,7 @@ mod tests {
             underlay_fwmask: 0xff0000,
             tailnet_route_table: 52,
             underlay_via_tunnel: true,
+            interface_luid: 0x0006_0000_0100_0000,
         }
     }
 

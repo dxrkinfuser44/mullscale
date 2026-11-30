@@ -6,6 +6,9 @@
 //! validation (SSID rules, path/CIDR rules, confirmation rules) still happens
 //! in `burrow-core` on the resulting drafts.
 
+use burrow_core::backend::{
+    BackendCapabilities, BackendKind, ModeAvailability, TailnetFlavor, all_modes,
+};
 use burrow_core::mode::RoutingMode;
 use burrow_core::orchestrator::{BlockReason, Phase, ProtectionStatus};
 use burrow_core::profile::{
@@ -344,12 +347,89 @@ pub fn decision_to_proto(d: &Decision, mode: RoutingMode) -> v1::PathInspection 
     }
 }
 
+// ---- Backend info ------------------------------------------------------------
+
+impl From<BackendKind> for v1::BackendKind {
+    fn from(k: BackendKind) -> Self {
+        match k {
+            BackendKind::Owned => Self::Owned,
+            BackendKind::Harness => Self::Harness,
+        }
+    }
+}
+
+impl From<TailnetFlavor> for v1::TailnetFlavor {
+    fn from(f: TailnetFlavor) -> Self {
+        match f {
+            TailnetFlavor::Unknown => Self::Unspecified,
+            TailnetFlavor::Kernel => Self::Kernel,
+            TailnetFlavor::Userspace => Self::Userspace,
+        }
+    }
+}
+
+/// One mode's availability on the wire.
+pub fn mode_availability_to_proto(
+    mode: RoutingMode,
+    a: ModeAvailability,
+) -> v1::ModeAvailabilityEntry {
+    let kind = match a {
+        ModeAvailability::Available => v1::ModeAvailabilityKind::Available,
+        ModeAvailability::AvailableWithCaveat(_) => v1::ModeAvailabilityKind::AvailableWithCaveat,
+        ModeAvailability::Refused(_) => v1::ModeAvailabilityKind::Refused,
+    };
+    v1::ModeAvailabilityEntry {
+        mode: v1::RoutingMode::from(mode).into(),
+        availability: kind.into(),
+        detail: a.detail().to_owned(),
+    }
+}
+
+/// Backend description for `State.backend`. Versions are empty when unknown.
+pub fn backend_info_to_proto(
+    caps: &BackendCapabilities,
+    vpn_version: &str,
+    mesh_version: &str,
+) -> v1::BackendInfo {
+    v1::BackendInfo {
+        kind: v1::BackendKind::from(caps.kind).into(),
+        vpn_version: vpn_version.to_owned(),
+        mesh_version: mesh_version.to_owned(),
+        tailnet_flavor: v1::TailnetFlavor::from(caps.tailnet_flavor).into(),
+        modes: all_modes(caps)
+            .into_iter()
+            .map(|(m, a)| mode_availability_to_proto(m, a))
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use burrow_core::profile::ProfileId;
     use burrow_core::split_tunnel::ProtectedComponents;
 
     use super::*;
+
+    #[test]
+    fn backend_info_lists_every_mode() {
+        use burrow_core::backend::Os;
+        let caps = BackendCapabilities::owned(Os::Windows, TailnetFlavor::Userspace);
+        let info = backend_info_to_proto(&caps, "2026.6", "");
+        assert_eq!(info.kind(), v1::BackendKind::Owned);
+        assert_eq!(info.tailnet_flavor(), v1::TailnetFlavor::Userspace);
+        assert_eq!(info.modes.len(), 4);
+        assert_eq!(info.modes[0].mode(), v1::RoutingMode::A);
+        assert_eq!(
+            info.modes[0].availability(),
+            v1::ModeAvailabilityKind::Available
+        );
+        assert!(info.modes[0].detail.is_empty());
+        assert_eq!(
+            info.modes[1].availability(),
+            v1::ModeAvailabilityKind::Refused
+        );
+        assert!(!info.modes[1].detail.is_empty());
+    }
 
     #[test]
     fn routing_mode_round_trip_and_strictness() {

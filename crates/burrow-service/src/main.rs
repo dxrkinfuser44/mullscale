@@ -226,6 +226,7 @@ fn run(_cfg: Config) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Platforms without a service runtime yet (macOS: `docs/design/macos.md`).
 #[cfg(not(any(target_os = "linux", windows)))]
 fn run(_cfg: Config) -> ExitCode {
     eprintln!("burrow-service: unsupported platform");

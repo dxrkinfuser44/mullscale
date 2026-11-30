@@ -84,6 +84,14 @@ pub async fn connect_local(path: &Path) -> io::Result<LocalStream> {
     }
 }
 
+/// Whether this process is SYSTEM or has Administrators enabled, so any
+/// pipe it creates has a trusted owner. Tests of the "untrusted server"
+/// refusal skip when this is true (elevated CI runners).
+#[cfg(windows)]
+pub fn process_is_privileged() -> bool {
+    burrow_winsys::current_process_is_privileged().unwrap_or(false)
+}
+
 /// The installed service's pipe.
 #[cfg(windows)]
 pub const DEFAULT_SERVICE_PIPE: &str = r"\\.\pipe\burrow-service";

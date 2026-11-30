@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 12:40:23 +1100
-Subject: [PATCH 09/14] mullvad-daemon: device-share guards and management RPC
+Subject: [PATCH 09/16] mullvad-daemon: device-share guards and management RPC
  stubs
 
 ---

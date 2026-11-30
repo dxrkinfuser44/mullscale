@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use gpui::{AppContext, Application, Bounds, Size, WindowBounds, WindowOptions, px};
+use gpui::{
+    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px,
+};
 
 use burrow_ui::assets::BurrowAssets;
 use burrow_ui::ipc::{IpcEndpoint, IpcServiceHandle};
@@ -65,6 +67,13 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(Size::new(px(min_w), px(min_h))),
+            // Without a title the window reads "Unnamed Window" in the
+            // window list and taskbar; app_id names it for Linux docks.
+            titlebar: Some(TitlebarOptions {
+                title: Some("Burrow".into()),
+                ..Default::default()
+            }),
+            app_id: Some("burrow".into()),
             ..Default::default()
         };
 

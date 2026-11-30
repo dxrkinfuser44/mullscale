@@ -32,3 +32,5 @@ target
 
 # Build/staging output of the Windows packaging scripts
 /dist/
+__pycache__/
+/.claude/worktrees/

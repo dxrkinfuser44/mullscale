@@ -6,13 +6,14 @@ use burrow_proto::v1;
 use gpui::prelude::FluentBuilder;
 use gpui::{AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Window, div, px};
 
+use crate::assets::BURROW_EMBLEM;
 use crate::commands::{REASON_D_ONBOARDING, UiCommand};
 use crate::forms::{Availability, ONBOARDING_STEPS};
 use crate::state::{AppAction, ServiceHealth, StatusTone, default_settings};
 use crate::text::{escape_untrusted_text, login_url_host};
 use crate::theme::{ThemePalette, space};
 use crate::ui::{self, ButtonKind};
-use crate::views::{BurrowApp, onboarding_traces, widgets};
+use crate::views::{BurrowApp, widgets};
 
 pub fn render(
     app: &mut BurrowApp,
@@ -77,6 +78,11 @@ pub fn render(
                     StatusTone::Lockdown,
                     "■",
                     burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT,
+                ),
+                Ok(v1::BlockReason::DeviceShareBlocked) => (
+                    StatusTone::Lockdown,
+                    "■",
+                    crate::state::DEVICE_SHARE_BLOCKED_FALLBACK,
                 ),
                 _ if health == ServiceHealth::Live => {
                     (StatusTone::Neutral, "○", "No problem reported")
@@ -316,7 +322,7 @@ pub fn render(
         .size_full()
         .min_h(px(560.0))
         .child(
-            // Left visual stage: vertical trace bundle converging into centred medallion.
+            // Left visual stage: a static centred medallion (no animation).
             div()
                 .relative()
                 .flex_none()
@@ -326,14 +332,10 @@ pub fn render(
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .child(onboarding_traces::stage(
-                    &app.metal,
-                    palette,
-                    app.anim_live(),
-                )),
+                .child(medallion(MEDALLION_PX)),
         )
         .child(
-            // Right editorial panel: solid canvas so traces never cross text.
+            // Right editorial panel.
             // Every step shares one skeleton: kicker row, display title,
             // lead, hairline, body, hairline, progress + Back / Continue.
             div()
@@ -532,5 +534,39 @@ fn rows(items: Vec<AnyElement>) -> AnyElement {
         .flex_col()
         .gap(px(space::LG))
         .children(items)
+        .into_any_element()
+}
+
+/// Diameter of the onboarding medallion (logical px).
+const MEDALLION_PX: f32 = 144.0;
+
+fn hex(hex: u32) -> Hsla {
+    gpui::Rgba {
+        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
+        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
+        b: (hex & 0xFF) as f32 / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// Flat emblem medallion: one rounded quad, a ring and the emblem SVG.
+fn medallion(diameter: f32) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(diameter))
+        .rounded(px(9999.0))
+        .bg(hex(0x22_22_22))
+        .border(px(2.0))
+        .border_color(hex(0x3A_3A_3A))
+        .child(
+            gpui::svg()
+                .path(BURROW_EMBLEM)
+                .size(px(diameter * 0.42))
+                .text_color(hex(0x4A_4A_4A)),
+        )
         .into_any_element()
 }

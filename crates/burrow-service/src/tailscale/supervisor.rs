@@ -463,11 +463,23 @@ mod tests {
 
     /// A shell that ignores SIGTERM, with `last` as an extra argument.
     fn stubborn(shell: &Path, last: &str) -> Proc {
-        let child = Command::new(shell)
-            .arg0("sh")
-            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", last])
-            .spawn()
-            .unwrap();
+        // A freshly copied binary can briefly be "busy" (ETXTBSY) while
+        // another test thread forks with the copy's write handle still
+        // open in the child; retry rather than flake.
+        let mut tries = 0;
+        let child = loop {
+            match Command::new(shell)
+                .arg0("sh")
+                .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", last])
+                .spawn()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other.unwrap(),
+            }
+        };
         std::thread::sleep(Duration::from_millis(200));
         Proc(child)
     }
