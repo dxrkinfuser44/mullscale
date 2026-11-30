@@ -175,26 +175,37 @@ function Get-BurrowTailscaled {
 
 # Safety net while traffic may be blocked: a SYSTEM task that undoes every
 # block Burrow (or the stock app) could hold, so the runner never stays offline.
-function Register-Unblock([int]$Minutes = 4) {
+# GitHub cancels a step whose runner cannot reach it for ~90 s, so every
+# block must be short. A detached watchdog force-unblocks after $Seconds
+# unless Unregister-Unblock ran first.
+function Register-Unblock([int]$Seconds = 45) {
     $script = Join-Path $OutDir 'unblock.ps1'
+    $done = Join-Path $OutDir 'unblock-cancel.txt'
+    Remove-Item -LiteralPath $done -ErrorAction SilentlyContinue
     @"
 `$ErrorActionPreference = 'Continue'
+Start-Sleep -Seconds $Seconds
+if (Test-Path -LiteralPath '$done') { exit 0 }
 Add-Content -LiteralPath '$OutDir\unblock-ran.txt' -Value (Get-Date -Format o)
-& '$MullvadCliExe' lockdown-mode set off 2>&1 | Out-Null
-& '$MullvadCliExe' disconnect 2>&1 | Out-Null
-Stop-Service burrow-service -Force -ErrorAction SilentlyContinue
-Stop-Service BurrowVpnd -Force -ErrorAction SilentlyContinue
-& '$SetupExe' reset-firewall 2>&1 | Out-Null
+& '$BurrowExe' disconnect 2>&1 | Out-Null
+& '$BurrowExe' mode set C --confirm-weaker 2>&1 | Out-Null
+& '$BurrowExe' lockdown off --confirm-weaker 2>&1 | Out-Null
+Start-Sleep -Seconds 5
+if (-not (Test-NetConnection 1.1.1.1 -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+    if (Test-Path -LiteralPath '$MullvadCliExe') { & '$MullvadCliExe' lockdown-mode set off 2>&1 | Out-Null }
+    Stop-Service burrow-service -Force -ErrorAction SilentlyContinue
+    Stop-Service BurrowVpnd -Force -ErrorAction SilentlyContinue
+    & '$SetupExe' reset-firewall 2>&1 | Out-Null
+}
 "@ | Set-Content -LiteralPath $script -Encoding UTF8
-    $at = (Get-Date).AddMinutes($Minutes).ToString('HH:mm')
-    & schtasks.exe /Create /F /TN BurrowE2EUnblock /SC ONCE /ST $at /RU SYSTEM /RL HIGHEST /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script" | Out-Null
-    Note "safety unblock task scheduled at $at"
+    Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) | Out-Null
+    Note "safety unblock armed for $Seconds s"
 }
 
 function Unregister-Unblock {
-    & schtasks.exe /Delete /F /TN BurrowE2EUnblock 2>&1 | Out-Null
+    Set-Content -LiteralPath (Join-Path $OutDir 'unblock-cancel.txt') -Value 'done'
     if (Test-Path -LiteralPath (Join-Path $OutDir 'unblock-ran.txt')) {
-        Check 'safety-unblock-not-needed' $false 'the safety unblock task had to run (a block outlived its step)'
+        Check 'safety-unblock-not-needed' $false 'the safety unblock had to run (a block outlived its step)'
     }
 }
 
@@ -266,13 +277,21 @@ switch ($Phase) {
         }
 
         # Burrow boots fail-closed (Mode A, lockdown on): once the daemon's
-        # firewall is up the runner is offline until the CLI relaxes it below.
-        # The safety task unblocks if this phase dies in between.
-        Register-Unblock 6
+        # firewall is up the runner is offline, so check the block at once
+        # and relax it through the CLI before the slower checks.
+        Register-Unblock 45
         Start-Service burrow-service
-        Check 'burrow-service-running' (Wait-Until { (Get-Service burrow-service).Status -eq 'Running' } 60) "state $((Get-Service burrow-service).Status)"
-        Check 'BurrowVpnd-started-by-service' (Wait-Until { (Get-Service BurrowVpnd).Status -eq 'Running' } 120) "state $((Get-Service BurrowVpnd).Status)"
-        Check 'cli-status' (Wait-Until { (Burrow status).Code -eq 0 } 90) 'burrow status exit 0 against the installed service'
+        Check 'cli-status' (Wait-Until { (Burrow status).Code -eq 0 } 40) 'burrow status exit 0 against the installed service'
+        Check 'boot-fail-closed-blocks-traffic' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 15) 'fresh install boots blocking: TCP 1.1.1.1:443 refused'
+        $bootStatus = (Burrow status).Out
+        $r = Burrow mode set C '--confirm-weaker'
+        $r2 = Burrow lockdown off '--confirm-weaker'
+        Check 'boot-lockdown-off' ($r2.Code -eq 0) "mode set C exit $($r.Code); lockdown off exit $($r2.Code): $(($r2.Out -split "`n")[0])"
+        Check 'runner-online-after-unblock' (Wait-Until { Test-Online } 20) 'online after lockdown off (disconnected)'
+        Unregister-Unblock
+        Note "boot status: $($bootStatus -replace "`n", ' / ')"
+        Check 'burrow-service-running' ((Get-Service burrow-service).Status -eq 'Running') "state $((Get-Service burrow-service).Status)"
+        Check 'BurrowVpnd-started-by-service' ((Get-Service BurrowVpnd).Status -eq 'Running') "state $((Get-Service BurrowVpnd).Status)"
         $st = $null
         [void](Wait-Until { $script:st = Get-Status; $script:st -and $script:st.backend } 90)
         $st = $script:st
@@ -300,76 +319,65 @@ switch ($Phase) {
         Check 'wfp-no-stock-provider' ($wfp.StockProviders.Count -eq 0 -and $wfp.StockFilters.Count -eq 0) 'Burrow created nothing under the stock Mullvad provider keys'
         Note "burrow providers registered: $(($wfp.BurrowProviders | ForEach-Object { "$($_.Key)=$($_.Name)" }) -join '; ')"
         Check 'tailnetd-not-running-unprotected' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled is not running while the tunnel is not verified (fail-closed)'
-        Check 'boot-fail-closed-blocks-traffic' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 60) 'fresh install boots blocking: TCP 1.1.1.1:443 refused'
-        Check 'boot-fail-closed-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider at boot"
-        $r = Burrow mode set C '--confirm-weaker'
-        Note "mode set C exit $($r.Code): $(($r.Out -split "`n")[0])"
-        $r = Burrow lockdown off '--confirm-weaker'
-        Check 'boot-lockdown-off' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
-        Check 'runner-online-after-unblock' (Wait-Until { Test-Online } 90) 'online after lockdown off (disconnected)'
         $r = Burrow mode set A
         Note "mode set A exit $($r.Code): $(($r.Out -split "`n")[0])"
-        Check 'runner-online-in-mode-a-unlocked' (Wait-Until { Test-Online } 60) 'online in Mode A, disconnected, lockdown off'
-        Unregister-Unblock
+        Check 'runner-online-in-mode-a-unlocked' (Wait-Until { Test-Online } 30) 'online in Mode A, disconnected, lockdown off'
     }
 
     'Block' {
-        Register-Unblock 5
+        Check 'online-before' (Test-Online) 'online before the block tests'
+        # Each block window stays well under GitHub's ~90 s offline limit.
+        # 1. Connect without an account: must fail closed.
+        Register-Unblock 45
         try {
-            Check 'online-before' (Test-Online) 'online before the block tests'
-            # 1. Connect without an account: must fail closed.
             $r = Burrow connect
-            Note "burrow connect (no account) exit $($r.Code): $($r.Out)"
-            $blocked = Wait-Until { $s = Get-Status; $s -and $s.state -eq 'blocked' -and $s.fail_closed } 60
+            $blocked = Wait-Until { $s = Get-Status; $s -and $s.state -eq 'blocked' -and $s.fail_closed } 20
+            $offline = Wait-Until { -not (Test-Tcp '1.1.1.1') } 10
             $s = Get-Status
-            $s | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir 'status-no-account-connect.json')
             $human = (Burrow status).Out
-            Check 'no-account-connect-fails-closed' $blocked "state=$($s.state) fail_closed=$($s.fail_closed) | $($human -replace "`n", ' / ')"
             $wfp = Get-Wfp 'no-account-connect'
-            Check 'no-account-connect-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider"
-            Check 'no-account-connect-no-stock-filters' ($wfp.StockFilters.Count -eq 0) "$($wfp.StockFilters.Count) filters under stock Mullvad provider"
-            Check 'no-account-connect-traffic-blocked' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 30) 'TCP 1.1.1.1:443 blocked while fail-closed'
-            Check 'no-account-tailnetd-not-running' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not started while blocked'
-            $r = Burrow disconnect
-            Check 'disconnect-after-block' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
-            Check 'disconnect-restores-traffic' (Wait-Until { Test-Online } 60) 'TCP 443 reachable after burrow disconnect (lockdown off)'
-            $s = Get-Status
-            Check 'disconnect-state' ($s -and $s.state -eq 'disconnected') "state=$($s.state) fail_closed=$($s.fail_closed)"
+            $r2 = Burrow disconnect
+            $back = Wait-Until { Test-Online } 20
+        } finally { Unregister-Unblock }
+        Note "burrow connect (no account) exit $($r.Code): $($r.Out)"
+        $s | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir 'status-no-account-connect.json')
+        Check 'no-account-connect-fails-closed' $blocked "state=$($s.state) fail_closed=$($s.fail_closed) | $($human -replace "`n", ' / ')"
+        Check 'no-account-connect-traffic-blocked' $offline 'TCP 1.1.1.1:443 blocked while fail-closed'
+        Check 'no-account-connect-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
+        Check 'no-account-connect-no-stock-filters' ($wfp.StockFilters.Count -eq 0) "$($wfp.StockFilters.Count) filters under stock Mullvad provider"
+        Check 'no-account-tailnetd-not-running' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not started while blocked'
+        Check 'disconnect-after-block' ($r2.Code -eq 0) "exit $($r2.Code): $(($r2.Out -split "`n")[0])"
+        Check 'disconnect-restores-traffic' $back 'TCP 443 reachable after burrow disconnect (lockdown off)'
+        $s = Get-Status
+        Check 'disconnect-state' ($s -and $s.state -eq 'disconnected') "state=$($s.state) fail_closed=$($s.fail_closed)"
 
-            # 2. Lockdown on: blocks while disconnected.
+        # 2. Lockdown on: blocks while disconnected; refused off in Mode A.
+        Register-Unblock 45
+        try {
             $r = Burrow lockdown on
-            Check 'lockdown-on' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
-            Check 'lockdown-status-on' ((Burrow lockdown status).Out -match 'lockdown on') 'burrow lockdown status reports on'
-            Check 'lockdown-blocks-traffic' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 30) 'TCP 1.1.1.1:443 blocked with lockdown on'
+            $st = (Burrow lockdown status).Out
+            $offline = Wait-Until { -not (Test-Tcp '1.1.1.1') } 10
             $wfp = Get-Wfp 'lockdown-on'
-            Check 'lockdown-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
-            Check 'lockdown-no-stock-filters' ($wfp.StockFilters.Count -eq 0) 'nothing under the stock provider'
-            # Contract (docs/testing/cli-contract.md): lockdown off is refused in Mode A.
-            $r = Burrow lockdown off '--confirm-weaker'
-            Check 'lockdown-off-refused-in-mode-a' ($r.Code -in 2, 4) "exit $($r.Code): $(($r.Out -split "`n")[0])"
-            $r = Burrow mode set C '--confirm-weaker'
-            Note "mode set C exit $($r.Code): $($r.Out)"
-            $r = Burrow lockdown off '--confirm-weaker'
-            Check 'lockdown-off' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
-            Check 'lockdown-off-restores-traffic' (Wait-Until { Test-Online } 60) 'TCP 443 reachable after lockdown off'
-            $wfp = Get-Wfp 'lockdown-off'
-            Note "burrow filters after lockdown off: $($wfp.BurrowFilters.Count)"
-            $r = Burrow mode set A
-            Note "mode set A exit $($r.Code): $($r.Out)"
-        } finally {
-            if (-not (Test-Online)) {
-                Write-Host '::warning::still offline at the end of Block: forcing the unblock now'
-                Burrow disconnect | Out-Null
-                Burrow mode set C '--confirm-weaker' | Out-Null
-                Burrow lockdown off '--confirm-weaker' | Out-Null
-                if (-not (Wait-Until { Test-Online } 20)) {
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $OutDir 'unblock.ps1')
-                    Start-Service burrow-service -ErrorAction SilentlyContinue
-                }
-                Check 'online-after-block-phase' (Test-Online) 'runner back online after Block'
-            }
-            Unregister-Unblock
-        }
+            $refused = Burrow lockdown off '--confirm-weaker'
+            $rc = Burrow mode set C '--confirm-weaker'
+            $off = Burrow lockdown off '--confirm-weaker'
+            $back = Wait-Until { Test-Online } 20
+        } finally { Unregister-Unblock }
+        Check 'lockdown-on' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
+        Check 'lockdown-status-on' ($st -match 'lockdown on') 'burrow lockdown status reports on'
+        Check 'lockdown-blocks-traffic' $offline 'TCP 1.1.1.1:443 blocked with lockdown on'
+        Check 'lockdown-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
+        Check 'lockdown-no-stock-filters' ($wfp.StockFilters.Count -eq 0) 'nothing under the stock provider'
+        # Contract (docs/testing/cli-contract.md): lockdown off is refused in Mode A.
+        Check 'lockdown-off-refused-in-mode-a' ($refused.Code -in 2, 4) "exit $($refused.Code): $(($refused.Out -split "`n")[0])"
+        Note "mode set C exit $($rc.Code): $(($rc.Out -split "`n")[0])"
+        Check 'lockdown-off' ($off.Code -eq 0) "exit $($off.Code): $(($off.Out -split "`n")[0])"
+        Check 'lockdown-off-restores-traffic' $back 'TCP 443 reachable after lockdown off'
+        $wfp = Get-Wfp 'lockdown-off'
+        Note "burrow filters after lockdown off: $($wfp.BurrowFilters.Count)"
+        $r = Burrow mode set A
+        Note "mode set A exit $($r.Code): $($r.Out)"
+        Check 'online-after-block-phase' (Wait-Until { Test-Online } 20) 'runner online after Block'
     }
 
     'SideBySide' {
@@ -431,7 +439,7 @@ switch ($Phase) {
         Snap 'stock-after-burrow-restart'
         Compare-Snap 'do-not-disturb-burrow-restart' 'stock-before-burrow-restart' 'stock-after-burrow-restart'
 
-        Register-Unblock 5
+        Register-Unblock 45
         try {
             # Arbiter, stock disconnected + lockdown off: Burrow is not refused for it.
             $r = Burrow connect
@@ -439,14 +447,16 @@ switch ($Phase) {
             $h = (Burrow status).Out
             Check 'arbiter-clear-when-stock-idle' ($h -notmatch [regex]::Escape($ExternalVpnText)) "stock idle; burrow status: $($h -replace "`n", ' / ')"
             Burrow disconnect | Out-Null
-            Check 'online-after-arbiter-clear' (Wait-Until { Test-Online } 60) 'online after burrow disconnect'
+            Check 'online-after-arbiter-clear' (Wait-Until { Test-Online } 20) 'online after burrow disconnect'
+            Unregister-Unblock
 
             # Arbiter, stock blocking (lockdown on): ExternalVpnActive.
+            Register-Unblock 45
             $r = Invoke-Exe -Exe $MullvadCliExe -CliArgs @('lockdown-mode', 'set', 'on') -Log 'stock-cli.log'
             Check 'stock-lockdown-on' ($r.Code -eq 0) "mullvad lockdown-mode set on: exit $($r.Code)"
             $r = Burrow connect
             Note "burrow connect with stock blocking: exit $($r.Code): $($r.Out)"
-            $ext = Wait-Until { (Burrow status).Out -match [regex]::Escape($ExternalVpnText) } 30
+            $ext = Wait-Until { (Burrow status).Out -match [regex]::Escape($ExternalVpnText) } 15
             $h = (Burrow status).Out
             $sj = Get-Status
             Check 'arbiter-external-vpn-active' $ext "burrow status: $($h -replace "`n", ' / ')"
@@ -457,7 +467,7 @@ switch ($Phase) {
             Burrow disconnect | Out-Null
             $r = Invoke-Exe -Exe $MullvadCliExe -CliArgs @('lockdown-mode', 'set', 'off') -Log 'stock-cli.log'
             Check 'stock-lockdown-off' ($r.Code -eq 0) "mullvad lockdown-mode set off: exit $($r.Code)"
-            Check 'online-after-arbiter' (Wait-Until { Test-Online } 60) 'online after stock lockdown off and burrow disconnect'
+            Check 'online-after-arbiter' (Wait-Until { Test-Online } 20) 'online after stock lockdown off and burrow disconnect'
             $ms = Invoke-Exe -Exe $MullvadCliExe -CliArgs @('status') -Log 'stock-cli.log'
             Check 'stock-mullvad-untouched-state' ($ms.Out -match 'Disconnected') "mullvad status: $($ms.Out)"
         } finally {
