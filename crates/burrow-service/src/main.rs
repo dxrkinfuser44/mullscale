@@ -83,17 +83,6 @@ fn run(cfg: Config) -> ExitCode {
     }
 }
 
-/// Platforms without a service runtime yet (macOS: see
-/// `docs/design/macos.md`). The library builds there; the service does not run.
-#[cfg(not(any(target_os = "linux", windows)))]
-fn run(cfg: Config) -> ExitCode {
-    let _ = cfg;
-    eprintln!(
-        "burrow-service: this platform has no service runtime yet (supported: Linux, Windows)"
-    );
-    ExitCode::from(1)
-}
-
 /// Windows: `install [OPTIONS]`, `uninstall`, `run [OPTIONS]` (the service
 /// body in an elevated console), `harness`, `service-run [OPTIONS]` (what
 /// the SCM launches).
@@ -237,6 +226,7 @@ fn run(_cfg: Config) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Platforms without a service runtime yet (macOS: `docs/design/macos.md`).
 #[cfg(not(any(target_os = "linux", windows)))]
 fn run(_cfg: Config) -> ExitCode {
     eprintln!("burrow-service: unsupported platform");

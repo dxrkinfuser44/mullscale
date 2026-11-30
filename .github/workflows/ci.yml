@@ -106,7 +106,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   msrv:
     # burrow-ui is left out: some of its locked dependencies declare a newer
@@ -183,7 +183,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   macos:
     # Exploratory: macOS is not a supported target yet (docs/design/macos.md).

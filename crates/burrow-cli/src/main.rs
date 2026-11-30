@@ -2633,6 +2633,21 @@ mod tests {
     async fn unprivileged_pipe_server_receives_nothing() {
         use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
+        // An elevated test process creates pipes owned by Administrators,
+        // which the client rightly trusts (CI runners are elevated).
+        // `net session` succeeds only in an elevated process.
+        let elevated = std::process::Command::new("net")
+            .arg("session")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if elevated {
+            eprintln!(
+                "skipped: needs an unelevated process (the pipe owner would be Administrators)"
+            );
+            return;
+        }
         let name = format!(r"\\.\pipe\burrow-cli-test-squat-{}", std::process::id());
         let mut server = assert_ok(ServerOptions::new().first_pipe_instance(true).create(&name));
         let result = connect(PathBuf::from(&name), Duration::from_secs(5), false).await;
