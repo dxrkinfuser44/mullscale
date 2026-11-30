@@ -546,7 +546,7 @@ fn shared_device(
     let mut actions = div().flex().flex_row().flex_wrap().gap(px(space::SM));
     actions = actions.child(ui::button(
         "device-adopt",
-        "Use the installed Mullvad app's device",
+        "Use the installed Mullvad app's device", // ui-names-provider: device-share policy wording
         palette,
         ButtonKind::Secondary,
         enabled,

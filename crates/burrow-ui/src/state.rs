@@ -300,7 +300,7 @@ pub const DEVICE_SHARE_BLOCKED_NOTICE: &str = "device_share_blocked";
 
 /// Fallback guidance when the device-share block carries no message.
 pub const DEVICE_SHARE_BLOCKED_FALLBACK: &str =
-    "The shared Mullvad device needs attention. Open Settings → Shared device.";
+    "The shared Mullvad device needs attention. Open Settings → Shared device."; // ui-names-provider: device-share policy wording
 
 /// User-facing guidance for block reasons that need the user to act, or
 /// `None` when the label alone says enough. Service-supplied text is escaped.

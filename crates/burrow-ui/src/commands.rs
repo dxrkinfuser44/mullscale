@@ -276,7 +276,7 @@ impl ConfirmWeakerDialog {
 const DEVICE_HEADER: &str = "CONFIRM SHARED DEVICE";
 
 /// Policy notice shown before adopting the installed app's device.
-pub const ADOPT_POLICY_NOTICE: &str = "Burrow will use the device that the installed Mullvad VPN app is signed in with, as a lease. Sharing one device between two apps is not approved by Mullvad. The installed app takes the device back automatically when it reconnects, and Burrow takes it again before its next connect. Your account number is read by the service from the installed app and is never shown here.";
+pub const ADOPT_POLICY_NOTICE: &str = "Burrow will use the device that the installed Mullvad VPN app is signed in with, as a lease. Sharing one device between two apps is not approved by Mullvad. The installed app takes the device back automatically when it reconnects, and Burrow takes it again before its next connect. Your account number is read by the service from the installed app and is never shown here."; // ui-names-provider: device-share policy wording
 
 impl ConfirmWeakerDialog {
     fn adopt_device() -> Self {
@@ -284,7 +284,7 @@ impl ConfirmWeakerDialog {
             variant: ConfirmVariant::AdoptDevice,
             title: DEVICE_HEADER.to_string(),
             body: ADOPT_POLICY_NOTICE.to_string(),
-            checkbox_label: "I understand sharing is not approved by Mullvad and the installed app will take the device back when it reconnects.".to_string(),
+            checkbox_label: "I understand sharing is not approved by Mullvad and the installed app will take the device back when it reconnects.".to_string(), // ui-names-provider: device-share policy wording
             acknowledged: false,
             pending_command: UiCommand::AdoptInstalledDevice { acknowledged: true },
         }
@@ -967,7 +967,7 @@ mod tests {
             &c,
         ));
         assert_eq!(d.variant, ConfirmVariant::AdoptDevice);
-        assert!(d.body.contains("not approved by Mullvad"));
+        assert!(d.body.contains("not approved by Mullvad")); // ui-names-provider: device-share policy wording
         assert!(d.body.contains("take"));
         let mut ok = d.clone();
         ok.acknowledged = true;
