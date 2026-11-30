@@ -8,7 +8,6 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -35,13 +34,12 @@ use crate::win::{
     LocalSd, OwnedHandle, open_path, require_owner, sid_to_string, token_user_sid, wide,
 };
 
-/// Whether a directory owned by `owner` may be made the service's private
-/// state directory: only `SYSTEM` or `Administrators` (anyone else could
-/// re-grant themselves access), or this process's own user when that user
-/// is itself privileged (an elevated administrator's directories may be owned
-/// by their own SID).
-pub fn dir_owner_acceptable(owner: &str, me: &str, me_privileged: bool) -> bool {
-    crate::trusted_owner(owner) || (me_privileged && owner == me)
+/// Whether a directory owned by `owner` may be made the private directory
+/// of a process running as `me`: `SYSTEM`, `Administrators`, or `me` itself
+/// (the service runs as `SYSTEM`, so in production that is the same set).
+/// Any other owner could re-grant itself access after the DACL is set.
+pub fn dir_owner_acceptable(owner: &str, me: &str) -> bool {
+    crate::trusted_owner(owner) || owner == me
 }
 
 /// Makes the existing directory `dir` private: a protected DACL (nothing
@@ -109,11 +107,11 @@ pub fn protect_dir(dir: &std::path::Path) -> io::Result<()> {
     let owner = sid_to_string(owner_sid)?;
     drop(owner_sd);
     let me = crate::current_user_sid()?;
-    if !dir_owner_acceptable(&owner, &me, crate::current_process_privileged()?) {
+    if !dir_owner_acceptable(&owner, &me) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "refusing to use {}: owned by {owner}, not SYSTEM or Administrators",
+                "refusing to use {}: owned by {owner}, not SYSTEM, Administrators or {me}",
                 dir.display()
             ),
         ));
@@ -506,28 +504,24 @@ mod tests {
     #[test]
     fn dir_owner_acceptance() {
         let me = "S-1-5-21-1-2-3-1001";
-        assert!(dir_owner_acceptable("S-1-5-18", me, false));
-        assert!(dir_owner_acceptable("S-1-5-32-544", me, false));
-        assert!(dir_owner_acceptable(me, me, true));
-        assert!(!dir_owner_acceptable(me, me, false));
-        assert!(!dir_owner_acceptable("S-1-5-21-1-2-3-1002", me, true));
-        assert!(!dir_owner_acceptable("S-1-1-0", me, true));
-        assert!(!dir_owner_acceptable("S-1-5-32-545", me, true));
+        assert!(dir_owner_acceptable("S-1-5-18", me));
+        assert!(dir_owner_acceptable("S-1-5-32-544", me));
+        assert!(dir_owner_acceptable(me, me));
+        assert!(dir_owner_acceptable("S-1-5-18", "S-1-5-18"));
+        assert!(!dir_owner_acceptable("S-1-5-21-1-2-3-1002", me));
+        assert!(!dir_owner_acceptable("S-1-5-21-1-2-3-1002", "S-1-5-18"));
+        assert!(!dir_owner_acceptable("S-1-1-0", me));
+        assert!(!dir_owner_acceptable("S-1-5-32-545", me));
+        assert!(!dir_owner_acceptable("S-1-5-11", "S-1-5-18"));
     }
 
     #[test]
-    fn protect_dir_refuses_files_and_checks_owner() {
+    fn protect_dir_refuses_files_and_protects_own_dirs() {
         let base =
             std::env::temp_dir().join(format!("burrow-winsys-protect-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        // A directory this test creates is owned by the current user (or
-        // Administrators when elevated): accepted only when privileged.
-        let res = protect_dir(&base);
-        if crate::current_process_privileged().unwrap() {
-            res.unwrap();
-        } else {
-            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        }
+        // Owned by this user (or Administrators when elevated): accepted.
+        protect_dir(&base).unwrap();
         // Still usable by this user.
         std::fs::write(base.join("f"), b"x").unwrap();
         assert!(protect_dir(&base.join("f")).is_err());
