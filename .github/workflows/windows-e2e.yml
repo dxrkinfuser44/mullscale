@@ -67,7 +67,13 @@ jobs:
           rustup toolchain install
           # protoc for the daemon's and the workspace's build scripts.
           $zip = "$env:RUNNER_TEMP\protoc.zip"
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip" -OutFile $zip
+          # Release downloads redirect to short-lived signed URLs, which have
+          # failed with "jwt:expired"; retry instead of failing the job.
+          $uri = "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip"
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $zip; break }
+            catch { if ($i -eq 5) { throw }; Write-Host "protoc download attempt $i failed: $($_.Exception.Message)"; Start-Sleep -Seconds (5 * $i) }
+          }
           Expand-Archive -LiteralPath $zip -DestinationPath C:\protoc -Force
           "PROTOC=C:\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
           & C:\protoc\bin\protoc.exe --version
