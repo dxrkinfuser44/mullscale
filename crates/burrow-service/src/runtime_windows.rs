@@ -48,10 +48,10 @@ use crate::tailscale::installed::{
     InstalledTailscale, ReadOnlyLocalApi, validate_installed_tailscaled,
 };
 use crate::tailscale::localapi::LocalApiClient;
-use crate::tailscale::{LocalApi, TailscaledControl};
 use crate::tailscale::supervisor_windows::{
     Flavour, INSTALLED_TAILSCALE_SERVICE, TailnetdConfig, WindowsTailscaledSupervisor,
 };
+use crate::tailscale::{LocalApi, TailscaledControl};
 
 /// Default SCM name of the patched VPN daemon: the name it registers itself
 /// under (`patches/mullvad/0001`, `SERVICE_NAME`).

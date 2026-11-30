@@ -207,7 +207,11 @@ fn state_of(r: &Reading) -> v1::State {
         lockdown_enabled: r.settings.as_ref().is_some_and(|s| s.lockdown_mode),
         notices,
         backend: Some(burrow_proto::convert::backend_info_to_proto(
-            &BackendCapabilities::harness(if cfg!(windows) { Os::Windows } else { Os::Linux }),
+            &BackendCapabilities::harness(if cfg!(windows) {
+                Os::Windows
+            } else {
+                Os::Linux
+            }),
             r.version.as_deref().unwrap_or_default(),
             "",
         )),

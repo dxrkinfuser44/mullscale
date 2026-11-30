@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{LocalApi, LocalApiError, Prefs, TailnetStatus, TailscaledControl, TailscaledError, UpOptions};
+use super::{
+    LocalApi, LocalApiError, Prefs, TailnetStatus, TailscaledControl, TailscaledError, UpOptions,
+};
 use crate::mullvad::BoxFut;
 
 /// Adapter the installed Tailscale app creates (Wintun, alias "Tailscale").
@@ -47,13 +49,22 @@ pub fn validate_installed_tailscaled(
         && lower.as_bytes()[0].is_ascii_alphabetic()
         && lower[1..].starts_with(":\\");
     if !absolute {
-        return Err(format!("the installed Tailscale binary {text} is not an absolute path"));
+        return Err(format!(
+            "the installed Tailscale binary {text} is not an absolute path"
+        ));
     }
-    if lower.split('\\').any(|c| c == ".." || c == "." || c.is_empty()) {
-        return Err(format!("the installed Tailscale binary {text} is not a canonical path"));
+    if lower
+        .split('\\')
+        .any(|c| c == ".." || c == "." || c.is_empty())
+    {
+        return Err(format!(
+            "the installed Tailscale binary {text} is not a canonical path"
+        ));
     }
     if !lower.ends_with("\\tailscaled.exe") {
-        return Err(format!("the installed Tailscale service runs {text}, not tailscaled.exe"));
+        return Err(format!(
+            "the installed Tailscale service runs {text}, not tailscaled.exe"
+        ));
     }
     let under = program_files.iter().any(|pf| {
         pf.to_str().is_some_and(|pf| {
@@ -225,7 +236,10 @@ mod tests {
             Some(Path::new(r"C:\Program Files\Tailscale\tailscaled.exe")),
             &pf(),
         );
-        assert_eq!(ok.unwrap(), PathBuf::from(r"C:\Program Files\Tailscale\tailscaled.exe"));
+        assert_eq!(
+            ok.unwrap(),
+            PathBuf::from(r"C:\Program Files\Tailscale\tailscaled.exe")
+        );
         assert!(
             validate_installed_tailscaled(
                 Some(Path::new(r"c:\program files\TAILSCALE\TailscaleD.EXE")),

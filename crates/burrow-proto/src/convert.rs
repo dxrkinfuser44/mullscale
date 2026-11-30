@@ -419,9 +419,15 @@ mod tests {
         assert_eq!(info.tailnet_flavor(), v1::TailnetFlavor::Userspace);
         assert_eq!(info.modes.len(), 4);
         assert_eq!(info.modes[0].mode(), v1::RoutingMode::A);
-        assert_eq!(info.modes[0].availability(), v1::ModeAvailabilityKind::Available);
+        assert_eq!(
+            info.modes[0].availability(),
+            v1::ModeAvailabilityKind::Available
+        );
         assert!(info.modes[0].detail.is_empty());
-        assert_eq!(info.modes[1].availability(), v1::ModeAvailabilityKind::Refused);
+        assert_eq!(
+            info.modes[1].availability(),
+            v1::ModeAvailabilityKind::Refused
+        );
         assert!(!info.modes[1].detail.is_empty());
     }
 

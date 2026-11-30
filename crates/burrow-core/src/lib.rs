@@ -4,7 +4,7 @@
 //! exhaustively without network access. Platform enforcement lives in
 //! `burrow-service`, which drives these types.
 //!
-//! * [`backend`] � backend capabilities and per-mode availability.
+//! * [`backend`] — backend capabilities and per-mode availability.
 //! * [`mode`] — routing modes A–D and their semantics.
 //! * [`orchestrator`] — fail-closed event-in/actions-out state machine.
 //! * [`profile`] — per-SSID network profiles and resolution.

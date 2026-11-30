@@ -945,8 +945,11 @@ fn backend_human(info: &v1::BackendInfo) -> String {
         let Ok(mode) = grpc_mode(e.mode) else {
             continue;
         };
-        line.push_str(&format!("
-  Mode {mode}: {}", availability_name(e)));
+        line.push_str(&format!(
+            "
+  Mode {mode}: {}",
+            availability_name(e)
+        ));
         if !e.detail.is_empty() {
             line.push_str(&format!(" ({})", e.detail));
         }
@@ -1005,8 +1008,7 @@ fn unmanaged(state: &v1::State) -> bool {
 fn state_human(state: &v1::State) -> String {
     let mut text = state_line(state);
     if let Some(info) = &state.backend {
-        text.push('
-');
+        text.push('\n');
         text.push_str(&backend_human(info));
     }
     text
@@ -1577,7 +1579,10 @@ async fn execute(
                 .map_err(CliError::from_status)?
                 .into_inner();
             if let Some(why) = mode_refusal(&current, mode) {
-                return Err(CliError::new(4, format!("Mode {mode} is not available: {why}")));
+                return Err(CliError::new(
+                    4,
+                    format!("Mode {mode} is not available: {why}"),
+                ));
             }
             let state = client
                 .set_routing_mode(v1::SetRoutingModeRequest {
@@ -3809,13 +3814,7 @@ mod tests {
     async fn device_share_adopt_from_installed_app_sends_no_account() {
         let (channel, records) = spawn_test_service(RecordingService::default()).await;
         for argv in [
-            &[
-                "burrow",
-                "device",
-                "share",
-                "adopt",
-                "--from-installed-app",
-            ][..],
+            &["burrow", "device", "share", "adopt", "--from-installed-app"][..],
             &[
                 "burrow",
                 "--json",

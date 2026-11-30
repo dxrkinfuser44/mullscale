@@ -1085,11 +1085,7 @@ async fn adopt_device_scrubs_the_account_number_from_daemon_errors() {
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), Code::FailedPrecondition);
-            let digits: String = err
-                .message()
-                .chars()
-                .filter(char::is_ascii_digit)
-                .collect();
+            let digits: String = err.message().chars().filter(char::is_ascii_digit).collect();
             assert!(
                 !digits.contains(ACCOUNT),
                 "account leaked for input {input:?}, echo {echoed:?}: {}",
