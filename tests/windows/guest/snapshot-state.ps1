@@ -114,9 +114,21 @@ $filtersXml = Join-Path $tmp 'filters.xml'
 & netsh.exe wfp show state file="$stateXml" | Out-Null
 & netsh.exe wfp show filters file="$filtersXml" verbose=on | Out-Null
 
+# netsh can write more than one XML document into one file (seen on
+# windows-latest: a second root after </wfpstate>); keep the first root.
+function Read-NetshXml([string]$Path) {
+    $raw = Get-Content -LiteralPath $Path -Raw
+    $m = [regex]::Match($raw, '<(?![?!])([A-Za-z_][\w.-]*)')
+    if (-not $m.Success) { throw "no XML root element in $Path" }
+    $close = "</$($m.Groups[1].Value)>"
+    $end = $raw.IndexOf($close, $m.Index)
+    if ($end -lt 0) { throw "no $close in $Path" }
+    return [xml]$raw.Substring(0, $end + $close.Length)
+}
+
 $providerNames = @{}
 if (Test-Path -LiteralPath $stateXml) {
-    [xml]$sx = Get-Content -LiteralPath $stateXml -Raw
+    $sx = Read-NetshXml $stateXml
     foreach ($p in @($sx.SelectNodes('//providers/item'))) {
         $key = [string]$p.providerKey
         if ($key) { $providerNames[$key] = [string]$p.displayData.name }
@@ -125,7 +137,7 @@ if (Test-Path -LiteralPath $stateXml) {
 $wfpStock = [ordered]@{}
 $wfpOther = [ordered]@{}
 if (Test-Path -LiteralPath $filtersXml) {
-    [xml]$fx = Get-Content -LiteralPath $filtersXml -Raw
+    $fx = Read-NetshXml $filtersXml
     $byProvider = @{}
     foreach ($f in @($fx.SelectNodes('//filters/item'))) {
         $pk = [string]$f.providerKey

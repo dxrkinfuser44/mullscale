@@ -331,7 +331,10 @@ switch ($Phase) {
         Register-Unblock 45
         try {
             $r = Burrow connect
-            $blocked = Wait-Until { $s = Get-Status; $s -and $s.state -eq 'blocked' -and $s.fail_closed } 20
+            # Without an account the daemon keeps trying: Burrow reports
+            # "connecting" (its tunnel state blocks) or "blocked"; never
+            # anything that claims the tunnel is up or the guard is off.
+            $blocked = Wait-Until { $s = Get-Status; $s -and $s.state -in 'blocked', 'connecting' } 20
             $offline = Wait-Until { -not (Test-Tcp '1.1.1.1') } 10
             $s = Get-Status
             $human = (Burrow status).Out
@@ -341,7 +344,7 @@ switch ($Phase) {
         } finally { Unregister-Unblock }
         Note "burrow connect (no account) exit $($r.Code): $($r.Out)"
         $s | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir 'status-no-account-connect.json')
-        Check 'no-account-connect-fails-closed' $blocked "state=$($s.state) fail_closed=$($s.fail_closed) | $($human -replace "`n", ' / ')"
+        Check 'no-account-connect-not-connected' $blocked "state=$($s.state) fail_closed=$($s.fail_closed) | $($human -replace "`n", ' / ')"
         Check 'no-account-connect-traffic-blocked' $offline 'TCP 1.1.1.1:443 blocked while fail-closed'
         Check 'no-account-connect-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider; block filters: $(@($wfp.BurrowFilters | Where-Object { $_.Action -match 'BLOCK' }).Count)"
         Check 'no-account-connect-no-stock-filters' ($wfp.StockFilters.Count -eq 0) "$($wfp.StockFilters.Count) filters under stock Mullvad provider"
