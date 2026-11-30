@@ -446,11 +446,12 @@ async fn run_owned(
             .map_err(runtime_error)?,
     );
     let (sup_tx, sup_rx) = mpsc::unbounded_channel();
-    let (tailscaled, localapi, interface, protected): (
+    let (tailscaled, localapi, interface, protected, tailnet_flavor): (
         Arc<dyn TailscaledControl>,
         Arc<dyn LocalApi>,
         String,
         ProtectedComponents,
+        burrow_core::backend::TailnetFlavor,
     ) = match target {
         MeshTarget::Burrow => {
             // An installed Tailscale (even stopped) or an unreadable SCM:
@@ -472,7 +473,13 @@ async fn run_owned(
                 )
                 .map_err(runtime_error)?,
             );
-            (sup, localapi, flavour.interface().to_owned(), protected)
+            (
+                sup,
+                localapi,
+                flavour.interface().to_owned(),
+                protected,
+                flavour.capability(),
+            )
         }
         MeshTarget::Installed => {
             // burrow-tailnetd is never started; the installed app is only
@@ -510,6 +517,8 @@ async fn run_owned(
                 localapi,
                 INSTALLED_TAILSCALE_ADAPTER.to_owned(),
                 protected,
+                // The installed app runs its own kernel (Wintun) adapter.
+                burrow_core::backend::TailnetFlavor::Kernel,
             )
         }
     };
@@ -530,7 +539,7 @@ async fn run_owned(
             protected: protected.clone(),
             backend: burrow_core::backend::BackendCapabilities::owned(
                 burrow_core::backend::Os::Windows,
-                flavour.capability(),
+                tailnet_flavor,
             ),
         },
         deps,

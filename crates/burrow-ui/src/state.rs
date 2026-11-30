@@ -1327,6 +1327,7 @@ pub fn default_offline_state() -> v1::State {
         active_profile: None,
         lockdown_enabled: true,
         notices: Vec::new(),
+        backend: None,
     }
 }
 

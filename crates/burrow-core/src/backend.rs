@@ -135,7 +135,14 @@ pub const fn mode_availability(mode: RoutingMode, caps: &BackendCapabilities) ->
 
 /// Availability of every mode, in order A–D.
 pub fn all_modes(caps: &BackendCapabilities) -> [(RoutingMode, ModeAvailability); 4] {
-    RoutingMode::ALL.map(|m| (m, mode_availability(m, caps)))
+    // Not `RoutingMode::ALL`: that is ordered by protection rank (A, C, D, B).
+    [
+        RoutingMode::A,
+        RoutingMode::B,
+        RoutingMode::C,
+        RoutingMode::D,
+    ]
+    .map(|m| (m, mode_availability(m, caps)))
 }
 
 #[cfg(test)]

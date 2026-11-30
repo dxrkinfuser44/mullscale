@@ -378,6 +378,7 @@ impl Harness {
                 orchestrator: OrchestratorConfig::default(),
                 policy: PolicyParams {
                     interface: IFACE.into(),
+                    target: crate::settings::MeshTarget::Burrow,
                 },
                 protected: ProtectedComponents::default(),
                 backend: burrow_core::backend::BackendCapabilities::owned(

@@ -2603,6 +2603,7 @@ mod tests {
                 "2026.6",
                 "",
             )),
+            target_mode: v1::RoutingMode::A.into(),
             ..Default::default()
         }
     }
