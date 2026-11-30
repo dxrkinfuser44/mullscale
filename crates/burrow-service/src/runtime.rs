@@ -9,25 +9,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use burrow_core::orchestrator::{OrchestratorConfig, PersistedIntent};
+use burrow_core::orchestrator::OrchestratorConfig;
 use burrow_core::split_tunnel::{ExecutablePath, PathFlavor, ProtectedComponents};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::driver::{Deps, Driver, DriverConfig, Input, watch_daemon};
+use crate::driver::{Deps, Driver, DriverConfig, watch_daemon};
 use crate::mullvad::grpc::GrpcMullvad;
 use crate::mullvad::supervisor::{VpnDaemonPaths, VpnDaemonSupervisor};
-use crate::persist::{self, INTENT_FILE, InstanceLock, Loaded, Store};
+use crate::persist::{self, InstanceLock, Store};
 use crate::policy::{PolicyParams, SystemVerifier};
 use crate::process::{SocketState, probe_socket};
+use crate::runtime_common::{load_intent, spawn_observers};
 use crate::server::BurrowService;
 use crate::server::acl::AccessPolicy;
 use crate::server::listener;
 use crate::settings::{load_profiles, load_rules, load_settings};
 use crate::tailscale::localapi::LocalApiClient;
 use crate::tailscale::supervisor::{TailscaledPaths, TailscaledSupervisor};
-use crate::tailscale::{LocalApi, SupervisorEvent, TailscaledControl};
 
 /// Fatal start-up errors.
 #[derive(Debug, thiserror::Error)]
@@ -78,17 +78,6 @@ fn protected_components(cfg: &Config) -> ProtectedComponents {
         }
     }
     p
-}
-
-fn load_intent(store: &Store) -> PersistedIntent {
-    match store.load::<PersistedIntent>(INTENT_FILE) {
-        Loaded::Ok(i) => i,
-        Loaded::Missing => PersistedIntent::default(),
-        Loaded::Rejected(why) => {
-            tracing::error!(%why, "ignoring persisted intent; using fail-closed defaults");
-            PersistedIntent::default()
-        }
-    }
 }
 
 /// Runs the service until SIGTERM/SIGINT.
@@ -147,7 +136,7 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
 
     let mullvad = Arc::new(GrpcMullvad::new(&cfg.mullvad_socket)?);
     let localapi = Arc::new(LocalApiClient::new(&cfg.tailscaled_socket()));
-    let (sup_tx, mut sup_rx) = mpsc::unbounded_channel();
+    let (sup_tx, sup_rx) = mpsc::unbounded_channel();
     let tailscaled = Arc::new(TailscaledSupervisor::new(
         TailscaledPaths {
             bin: cfg.tailscaled_bin.clone(),
@@ -164,6 +153,7 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
         tailscaled: tailscaled.clone(),
         localapi: localapi.clone(),
         verifier: Arc::new(SystemVerifier),
+        arbiter: None,
     };
     let (driver, handle) = Driver::new(
         DriverConfig {
@@ -184,45 +174,7 @@ pub async fn run(cfg: Config) -> Result<(), RuntimeError> {
 
     // Observers.
     tokio::spawn(watch_daemon(mullvad.clone(), handle.clone()));
-    {
-        let h = handle.clone();
-        tokio::spawn(async move {
-            while let Some(SupervisorEvent::Exited { .. }) = sup_rx.recv().await {
-                if !h.send(Input::TailscaledExited).await {
-                    return;
-                }
-            }
-        });
-    }
-    {
-        let h = handle.clone();
-        tokio::spawn(async move {
-            let mut t = tokio::time::interval(Duration::from_secs(15));
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                t.tick().await;
-                if !h.send(Input::HealthTick).await {
-                    return;
-                }
-            }
-        });
-    }
-    {
-        let h = handle.clone();
-        let ts = tailscaled.clone();
-        let api = localapi.clone();
-        tokio::spawn(async move {
-            loop {
-                let status = if ts.is_running() {
-                    api.status().await.ok().map(Box::new)
-                } else {
-                    None
-                };
-                h.try_send(Input::TailnetStatus(status));
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        });
-    }
+    spawn_observers(&handle, sup_rx, tailscaled.clone(), localapi.clone());
     if cfg.watch_network {
         tokio::spawn(crate::network::watch(
             handle.clone(),

@@ -39,6 +39,10 @@ struct World {
     no_iface_on_start: bool,
     /// The live verifier reports a mismatch.
     live_bad: bool,
+    /// The arbiter reports another VPN as active.
+    external_active: bool,
+    /// `TakeDeviceLease` answer: `Ok((rotated, state))`, or an error.
+    lease: Option<Result<(bool, ShareState), ()>>,
 }
 
 #[derive(Clone, Default)]
@@ -215,6 +219,29 @@ impl MullvadControl for Fakes {
     ) -> BoxFut<'_, Result<(), MullvadError>> {
         ready(Err(MullvadError::Unsupported("LeaveDeviceShare")))
     }
+    fn take_device_lease(
+        &self,
+    ) -> BoxFut<'_, Result<(bool, crate::mullvad::share_ext::DaemonShareStatus), MullvadError>>
+    {
+        self.push("lease:take");
+        let answer = self.w().lease;
+        ready(match answer {
+            Some(Ok((rotated, state))) => Ok((
+                rotated,
+                crate::mullvad::share_ext::DaemonShareStatus {
+                    state,
+                    device_name: "Happy Seagull".into(),
+                    device_id: "dev-1".into(),
+                    key_generation: 2,
+                    bound_factors: Vec::new(),
+                    lease: true,
+                    recent_takeovers: 1,
+                },
+            )),
+            Some(Err(())) => Err(unavailable()),
+            None => Err(MullvadError::Unsupported("TakeDeviceLease")),
+        })
+    }
 }
 
 impl TailscaledControl for Fakes {
@@ -315,8 +342,27 @@ fn intent(mode: RoutingMode, want_connected: bool) -> PersistedIntent {
     }
 }
 
+impl crate::coexist::ExternalVpnProbe for Fakes {
+    fn probe(&self) -> BoxFut<'_, crate::coexist::Verdict> {
+        self.push("arbiter:probe");
+        ready(if self.w().external_active {
+            crate::coexist::Verdict::Active("test")
+        } else {
+            crate::coexist::Verdict::Clear
+        })
+    }
+}
+
 impl Harness {
     fn new(intent: PersistedIntent, fakes: Fakes) -> Self {
+        Self::build(intent, fakes, false)
+    }
+
+    fn with_arbiter(intent: PersistedIntent, fakes: Fakes) -> Self {
+        Self::build(intent, fakes, true)
+    }
+
+    fn build(intent: PersistedIntent, fakes: Fakes, arbiter: bool) -> Self {
         let dir = temp_dir();
         let store = Store::open(&dir).expect("store");
         let shared = Arc::new(fakes.clone());
@@ -324,7 +370,8 @@ impl Harness {
             mullvad: shared.clone(),
             tailscaled: shared.clone(),
             localapi: shared.clone(),
-            verifier: shared,
+            verifier: shared.clone(),
+            arbiter: arbiter.then_some(shared as Arc<dyn crate::coexist::ExternalVpnProbe>),
         };
         let (driver, handle) = Driver::new(
             DriverConfig {
@@ -862,6 +909,65 @@ async fn persisted_unsupported_mode_stays_blocked_behind_the_guard() {
     assert!(h.has_notice("mode_unsupported"));
 }
 
+// ---- Side-by-side arbiter ---------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn active_external_vpn_refuses_the_connect_until_clear() {
+    let fakes = Fakes::default();
+    fakes.w().external_active = true;
+    let h = Harness::with_arbiter(intent(RoutingMode::A, false), fakes);
+    h.daemon_up().await;
+    h.handle
+        .command(Command::Connect {
+            mode: None,
+            confirmed_weaker: false,
+        })
+        .await
+        .expect("connect");
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::ExternalVpnActive,
+    ))
+    .await;
+    assert!(h.fakes.count("arbiter:probe") >= 1);
+    assert_eq!(h.fakes.count("connect"), 0, "{:?}", h.fakes.log());
+    assert!(h.has_notice("external_vpn_active"));
+    assert_eq!(
+        h.handle.published().state.block_reason,
+        v1::BlockReason::ExternalVpnActive as i32
+    );
+    {
+        let w = h.fakes.w();
+        assert!(!w.ts_running && w.lockdown);
+    }
+    // The other VPN is gone: the pipeline re-runs and connects.
+    h.fakes.w().external_active = false;
+    assert!(h.handle.send(Input::ExternalVpn(false)).await);
+    h.settle().await;
+    assert_eq!(h.fakes.count("connect"), 1, "{:?}", h.fakes.log());
+    assert!(!h.has_notice("external_vpn_active"));
+    h.tunnel_up().await;
+    h.wait_phase(Phase::Active).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_vpn_appearing_blocks_and_stops_tailscaled() {
+    let fakes = Fakes::default();
+    let h = Harness::with_arbiter(intent(RoutingMode::A, false), fakes);
+    h.daemon_up().await;
+    h.connect().await;
+    h.wait_phase(Phase::Active).await;
+    assert!(h.fakes.w().ts_running);
+    assert!(h.handle.send(Input::ExternalVpn(true)).await);
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::ExternalVpnActive,
+    ))
+    .await;
+    let w = h.fakes.w();
+    assert!(!w.ts_running && w.lockdown);
+    assert!(w.mesh.as_ref().is_none_or(|m| m.interface_name.is_empty()));
+    assert!(!w.log.iter().any(|l| l == "disconnect"), "{:?}", w.log);
+}
+
 // ---- H1: two-phase apply ----------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -960,4 +1066,85 @@ async fn replaced_interface_fails_the_health_check() {
             .interface_name
             .is_empty()
     );
+}
+
+// ---- Device lease (patch 0013) ---------------------------------------------
+
+fn lease_harness(answer: Result<(bool, ShareState), ()>) -> Harness {
+    let fakes = Fakes::default();
+    fakes.w().lease = Some(answer);
+    let h = Harness::new(intent(RoutingMode::A, false), fakes);
+    let store = Store::open(&h.dir).expect("store");
+    crate::share::save_share_record(
+        &store,
+        &crate::share::ServiceShareRecord {
+            device_id: "dev-1".into(),
+            device_name: "Happy Seagull".into(),
+            key_generation: 1,
+            bound_factors: Vec::new(),
+            lease: true,
+        },
+    )
+    .expect("save share record");
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_rotated_lease_is_taken_before_connecting() {
+    let h = lease_harness(Ok((true, ShareState::Healthy)));
+    h.daemon_up().await;
+    h.connect().await;
+    h.settle().await;
+    let take = h.fakes.pos("lease:take").expect("lease taken");
+    let connect = h.fakes.pos("connect").expect("connected");
+    assert!(take < connect, "{:?}", h.fakes.log());
+    assert!(!h.has_notice("device_share_blocked"));
+    h.tunnel_up().await;
+    h.wait_phase(Phase::Active).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_lease_blocks_without_connecting() {
+    let h = lease_harness(Ok((false, ShareState::Stale)));
+    h.daemon_up().await;
+    h.connect().await;
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::DeviceShareBlocked,
+    ))
+    .await;
+    assert_eq!(h.fakes.count("lease:take"), 1, "{:?}", h.fakes.log());
+    assert_eq!(h.fakes.count("connect"), 0, "{:?}", h.fakes.log());
+    assert!(h.has_notice("device_share_blocked"));
+    assert_eq!(
+        h.handle.published().state.block_reason,
+        v1::BlockReason::DeviceShareBlocked as i32
+    );
+    let w = h.fakes.w();
+    assert!(!w.ts_running && w.lockdown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_error_blocks_without_connecting() {
+    let h = lease_harness(Err(()));
+    h.daemon_up().await;
+    h.connect().await;
+    h.wait_phase(Phase::Blocked(
+        burrow_core::orchestrator::BlockReason::DeviceShareBlocked,
+    ))
+    .await;
+    assert_eq!(h.fakes.count("connect"), 0, "{:?}", h.fakes.log());
+    assert_eq!(h.fakes.count("reconnect"), 0, "{:?}", h.fakes.log());
+    assert!(h.has_notice("device_share_blocked"));
+    let w = h.fakes.w();
+    assert!(!w.ts_running && w.lockdown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_lease_record_never_takes_the_lease() {
+    let h = Harness::new(intent(RoutingMode::A, false), Fakes::default());
+    h.daemon_up().await;
+    h.connect().await;
+    h.settle().await;
+    assert_eq!(h.fakes.count("lease:take"), 0);
+    assert_eq!(h.fakes.count("connect"), 1);
 }

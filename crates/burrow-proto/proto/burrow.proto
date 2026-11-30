@@ -94,6 +94,8 @@ service Burrow {
   rpc ImportDeviceShare(ImportDeviceShareRequest) returns (DeviceShareStatus);
   rpc TakeoverDeviceShare(TakeoverDeviceShareRequest) returns (DeviceShareStatus);
   rpc LeaveDeviceShare(LeaveDeviceShareRequest) returns (LeaveDeviceShareResponse);
+  // Adopts an existing device of the account as a lease (never creates one).
+  rpc AdoptDevice(AdoptDeviceRequest) returns (DeviceShareStatus);
 }
 
 // =============================================================================
@@ -159,6 +161,13 @@ enum BlockReason {
   BLOCK_REASON_TAILSCALED_CRASH_LOOP = 5;
   BLOCK_REASON_LOCKDOWN_CONFLICT = 6;
   BLOCK_REASON_EXIT_NODE_UNAVAILABLE = 7;
+  // Another VPN on this machine (the installed Mullvad app) is connected or
+  // blocking; Burrow waits until it is disconnected with lockdown off.
+  BLOCK_REASON_EXTERNAL_VPN_ACTIVE = 8;
+  // The leased shared Mullvad device could not be taken before connecting
+  // (stale, revoked or corrupt share, or the daemon failed). Waits for the
+  // user; see the device_share_blocked notice for guidance.
+  BLOCK_REASON_DEVICE_SHARE_BLOCKED = 9;
 }
 
 enum TunnelProtocol {
@@ -705,6 +714,10 @@ message DeviceShareStatus {
   repeated string bound_factors = 5;
   // Non-empty when state is blocked or degraded.
   string guidance = 6;
+  // The device is held as a lease (taken over before every connect).
+  bool lease = 7;
+  // Lease takeovers while connected in the last 24 h.
+  uint32 recent_takeovers = 8;
 }
 
 message ExportDeviceShareRequest {
@@ -740,3 +753,16 @@ message LeaveDeviceShareRequest {
 }
 
 message LeaveDeviceShareResponse {}
+
+message AdoptDeviceRequest {
+  // SENSITIVE: account number. Never logged or stored by the service. Empty
+  // when from_installed_app is set.
+  string account_number = 1;
+  // Existing device of the account to adopt. Required unless
+  // from_installed_app is set.
+  string device_id = 2;
+  bool confirm_remove_current_device = 3;
+  // Windows only: read the account and device from the installed Mullvad
+  // app (read-only).
+  bool from_installed_app = 4;
+}

@@ -72,6 +72,13 @@ on `\\.\pipe\burrow-service`; changes there need an elevated client.
   sent. The per-user pipe must be owned by the connecting user, and the
   foreground host refuses to run elevated.
 * Nothing is polled while no client is connected.
-* Drop-in on Windows is the same control-only backend pointed at the patched
-  daemon (`--vpn-pipe`); its fail-closed routing modes are not implemented.
+* The installed service runs this harness only with `--backend harness`, or by
+  default when Burrow's own VPN daemon service (`BurrowVpnd`) is not
+  installed. Otherwise it runs the **owned** backend
+  ([`side-by-side.md`](side-by-side.md) §4, [`service.md`](service.md)):
+  Burrow's own VPN daemon and its own tailscaled (a child process, userspace
+  networking while the installed Tailscale exists) behind the fail-closed
+  pipeline, next to the installed apps. There the installed Mullvad app is only
+  read (never changed); while it is connected or blocking, Burrow stays
+  `Blocked(ExternalVpnActive)`.
 * Linux has no harness host yet.

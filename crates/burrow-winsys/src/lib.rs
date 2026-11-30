@@ -17,11 +17,18 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 #[cfg(windows)]
+mod owned;
+#[cfg(windows)]
 mod smbios;
 #[cfg(windows)]
 mod svc;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub use owned::{
+    ADMIN_PIPE_PREFIX, KillOnCloseJob, WfpFilterSummary, admin_pipe_name, interface_index_by_alias,
+    open_admin_pipe, pipe_server_pid, process_user_sid, protect_dir, wfp_provider_filters,
+};
 #[cfg(windows)]
 pub use smbios::{MAX_RAW_SMBIOS_BYTES, RawSmbiosData, parse_raw_smbios_header, read_raw_smbios};
 #[cfg(windows)]
@@ -78,6 +85,10 @@ pub const HARNESS_PIPE_PREFIX: &str = r"\\.\pipe\burrow-harness-";
 /// Where tailscaled serves its LocalAPI. Only administrators can create pipes
 /// under `ProtectedPrefix\Administrators`.
 pub const TAILSCALED_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
+
+/// Where Burrow's own tailscaled (`burrow-tailnetd`) serves its LocalAPI
+/// (`docs/design/side-by-side.md` §2.2).
+pub const BURROW_TAILNETD_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Burrow\tailnetd";
 
 /// The harness pipe of the user with string SID `sid`.
 pub fn harness_pipe_name(sid: &str) -> String {

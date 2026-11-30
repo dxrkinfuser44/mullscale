@@ -38,6 +38,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use crate::coexist::InstalledDeviceSource;
 use crate::driver::{Command, CommandError, DriverHandle, Published, Reply, SettingsPatch};
 use crate::mullvad::share_ext::DaemonShareStatus;
 use crate::mullvad::{
@@ -81,6 +82,7 @@ pub struct BurrowService {
     protected: ProtectedComponents,
     store: Store,
     subscriptions: quota::Quota,
+    installed_app: Option<Arc<dyn InstalledDeviceSource>>,
 }
 
 impl std::fmt::Debug for BurrowService {
@@ -105,7 +107,16 @@ impl BurrowService {
             protected,
             store,
             subscriptions: quota::Quota::default(),
+            installed_app: None,
         }
+    }
+
+    /// Read-only source for `AdoptDevice { from_installed_app }` (Windows,
+    /// owned backend). Without one that request fails its precondition.
+    #[must_use]
+    pub fn with_installed_app(mut self, source: Arc<dyn InstalledDeviceSource>) -> Self {
+        self.installed_app = Some(source);
+        self
     }
 
     /// Wraps the service with request-size limits.
@@ -1019,6 +1030,8 @@ impl Burrow for BurrowService {
                 key_generation: 0,
                 bound_factors: Vec::new(),
                 guidance: share_guidance(ShareState::Corrupt).to_owned(),
+                lease: false,
+                recent_takeovers: 0,
             }));
         }
         match self.mullvad.device_share_status().await {
@@ -1035,6 +1048,8 @@ impl Burrow for BurrowService {
                         key_generation: 0,
                         bound_factors: Vec::new(),
                         guidance: share_guidance(ShareState::Corrupt).to_owned(),
+                        lease: false,
+                        recent_takeovers: 0,
                     }));
                 }
                 Ok(Response::new(share_status_to_proto(st, peer.role)))
@@ -1056,6 +1071,8 @@ impl Burrow for BurrowService {
                         key_generation: rec.key_generation,
                         bound_factors: rec.bound_factors,
                         guidance: "daemon does not support device sharing (blocked)".to_owned(),
+                        lease: rec.lease,
+                        recent_takeovers: 0,
                     }))
                 } else {
                     Err(Status::unimplemented(
@@ -1225,6 +1242,64 @@ impl Burrow for BurrowService {
             .map_err(|e| Status::internal(format!("failed to remove share record: {e}")))?;
         Ok(Response::new(v1::LeaveDeviceShareResponse {}))
     }
+
+    async fn adopt_device(
+        &self,
+        request: Request<v1::AdoptDeviceRequest>,
+    ) -> Result<Response<v1::DeviceShareStatus>, Status> {
+        let peer = authorize(&request, RpcClass::Mutate)?;
+        require_smbios_factors()?;
+        let req = request.get_ref();
+        let (account, device_id) = if req.from_installed_app {
+            if !req.account_number.is_empty() || !req.device_id.trim().is_empty() {
+                return Err(Status::invalid_argument(
+                    "from_installed_app takes no account_number or device_id",
+                ));
+            }
+            let Some(source) = self.installed_app.as_ref() else {
+                return Err(Status::failed_precondition(
+                    "reading the installed Mullvad VPN app is only available on Windows",
+                ));
+            };
+            let (account, id) = source.installed_device().await.map_err(|e| {
+                Status::failed_precondition(format!(
+                    "could not read the installed Mullvad VPN app's device: {e}"
+                ))
+            })?;
+            (normalize_account_number(account.expose_secret())?, id)
+        } else {
+            let id = req.device_id.trim();
+            if id.is_empty() || id.len() > 128 {
+                return Err(Status::invalid_argument(
+                    "device_id is required (at most 128 bytes)",
+                ));
+            }
+            (
+                normalize_account_number(&req.account_number)?,
+                id.to_owned(),
+            )
+        };
+        if device_id.is_empty() || device_id.len() > 128 {
+            return Err(Status::invalid_argument("device_id is invalid"));
+        }
+
+        let sent = account.clone();
+        let st = self
+            .mullvad
+            .adopt_device(account, device_id, req.confirm_remove_current_device)
+            .await
+            .map_err(|e| {
+                without_secrets(
+                    mullvad_status(e.without_secret(sent.expose_secret())),
+                    &[sent.expose_secret()],
+                )
+            })?;
+        if st.state != ShareState::NotShared {
+            save_share_record(&self.store, &ServiceShareRecord::from_daemon_status(&st))
+                .map_err(|e| Status::internal(format!("failed to persist share record: {e}")))?;
+        }
+        Ok(Response::new(share_status_to_proto(st, peer.role)))
+    }
 }
 
 fn require_smbios_factors() -> Result<(), Status> {
@@ -1310,6 +1385,8 @@ fn share_status_to_proto(st: DaemonShareStatus, role: Role) -> v1::DeviceShareSt
         key_generation: st.key_generation,
         bound_factors: st.bound_factors,
         guidance: share_guidance(st.state).to_owned(),
+        lease: st.lease,
+        recent_takeovers: st.recent_takeovers,
     }
 }
 

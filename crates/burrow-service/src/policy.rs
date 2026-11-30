@@ -36,6 +36,23 @@ pub const DEFAULT_TAILNET_TABLE: u32 = 52;
 pub const TAILNET_DNS: &str = "100.100.100.100";
 /// nftables table of the patched daemon.
 pub const DAEMON_NFT_TABLE: &str = "burrow_vpnd";
+
+/// WFP provider key of the patched VPN daemon (`burrow-vpnd`), as a `u128`
+/// in `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` order. Source of truth:
+/// `MullvadGuids::Provider()` in
+/// `third_party/mullvadvpn-app/windows/winfw/src/winfw/mullvadguids.cpp`
+/// (patch 0012 gives the fork its own GUIDs); a test keeps them in step.
+pub const VPND_WFP_PROVIDER: u128 = 0x4d51_a57c_0461_4bd7_90bb_2581_3127_25a9;
+
+/// WFP provider key of the stock Mullvad VPN app (upstream
+/// `MullvadGuids::Provider()`, the value patch 0012 replaces). Filters under
+/// it belong to the installed app; the Windows verifier refuses to use it.
+pub const STOCK_MULLVAD_WFP_PROVIDER: u128 = 0x21e1_dab8_b9db_43c0_b343_eb93_65c7_bdd2;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{VPND_TUNNEL_ADAPTER, WindowsVerifier, adapter_check, wfp_check};
 /// Priority of the daemon's `not fwmark .. lookup <tunnel table>` rule
 /// (patch 0004 pins it).
 pub const PRIO_TUNNEL: u64 = 32765;
@@ -838,6 +855,62 @@ impl LiveVerifier for SystemVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parses `MullvadGuids::Provider()` out of the fork's `mullvadguids.cpp`.
+    fn provider_guid_in(cpp: &str) -> Option<u128> {
+        let start = cpp.find("MullvadGuids::Provider()")?;
+        let body = &cpp[start..];
+        let body = &body[..body.find("return g;")?];
+        let nums: Vec<u128> = body
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter_map(|t| t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")))
+            .map(|h| u128::from_str_radix(h, 16).ok())
+            .collect::<Option<_>>()?;
+        let [d1, d2, d3, rest @ ..] = nums.as_slice() else {
+            return None;
+        };
+        if rest.len() != 8 || *d1 > 0xffff_ffff || *d2 > 0xffff || *d3 > 0xffff {
+            return None;
+        }
+        let mut v = (d1 << 96) | (d2 << 80) | (d3 << 64);
+        for (i, b) in rest.iter().enumerate() {
+            if *b > 0xff {
+                return None;
+            }
+            v |= b << (56 - 8 * i);
+        }
+        Some(v)
+    }
+
+    #[test]
+    fn wfp_provider_matches_the_fork() {
+        const CPP: &str = include_str!(
+            "../../../third_party/mullvadvpn-app/windows/winfw/src/winfw/mullvadguids.cpp"
+        );
+        assert_eq!(
+            provider_guid_in(CPP),
+            Some(VPND_WFP_PROVIDER),
+            "update VPND_WFP_PROVIDER from mullvadguids.cpp"
+        );
+        let sample = "const GUID &MullvadGuids::Provider()
+{
+	static const GUID g =
+	{
+		0x01234567,
+		0x89ab,
+		0xcdef,
+		{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }
+	};
+
+	return g;
+}";
+        assert_eq!(
+            provider_guid_in(sample),
+            Some(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef)
+        );
+        assert_eq!(provider_guid_in("nothing here"), None);
+        assert_ne!(VPND_WFP_PROVIDER, STOCK_MULLVAD_WFP_PROVIDER);
+    }
 
     fn params() -> PolicyParams {
         PolicyParams {

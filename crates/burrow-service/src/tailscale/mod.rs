@@ -14,6 +14,8 @@
 pub mod localapi;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
+#[cfg(windows)]
+pub mod supervisor_windows;
 
 use burrow_core::redact::SecretString;
 use serde::Deserialize;

@@ -288,6 +288,7 @@ pub fn block_reason_label(raw: i32) -> &'static str {
         Ok(v1::BlockReason::MullvadDaemonUnavailable) => "VPN DAEMON UNAVAILABLE",
         Ok(v1::BlockReason::TailscaledCrashLoop) => "MESH DAEMON CRASH LOOP",
         Ok(v1::BlockReason::LockdownConflict) => "LOCKDOWN CONFLICT",
+        Ok(v1::BlockReason::ExternalVpnActive) => "INSTALLED VPN APP ACTIVE",
         _ => "REASON NOT REPORTED",
     }
 }

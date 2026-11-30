@@ -83,8 +83,9 @@ fn run(cfg: Config) -> ExitCode {
     }
 }
 
-/// Windows: `install [OPTIONS]`, `uninstall`, `service-run [OPTIONS]`
-/// (the latter is what the SCM launches).
+/// Windows: `install [OPTIONS]`, `uninstall`, `run [OPTIONS]` (the service
+/// body in an elevated console), `harness`, `service-run [OPTIONS]` (what
+/// the SCM launches).
 #[cfg(windows)]
 fn windows_subcommand() -> Option<ExitCode> {
     use burrow_service::{runtime_windows, winsvc};
@@ -108,6 +109,7 @@ fn windows_subcommand() -> Option<ExitCode> {
             Some(report(winsvc::install(rest)))
         }
         "harness" => Some(harness_foreground(&rest)),
+        "run" => Some(service_foreground(&rest)),
         "uninstall" => Some(report(winsvc::uninstall())),
         winsvc::SERVICE_RUN_ARG => {
             init_logging();
@@ -121,7 +123,16 @@ fn windows_subcommand() -> Option<ExitCode> {
 #[cfg(windows)]
 fn harness_foreground(args: &[std::ffi::OsString]) -> ExitCode {
     use burrow_service::runtime_windows;
-    let options = match runtime_windows::parse_options(args) {
+    let options = match runtime_windows::parse_options(args).and_then(|o| {
+        if o.backend == Some(runtime_windows::Backend::Owned) || o.tailscaled.is_some() {
+            Err("the per-user host only runs the harness backend".to_owned())
+        } else {
+            Ok(runtime_windows::Options {
+                backend: Some(runtime_windows::Backend::Harness),
+                ..o
+            })
+        }
+    }) {
         Ok(o) => o,
         Err(e) => {
             eprintln!(
@@ -145,6 +156,39 @@ fn harness_foreground(args: &[std::ffi::OsString]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("burrow-service harness: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `run`: the service body in the foreground (elevated console) until Ctrl+C.
+#[cfg(windows)]
+fn service_foreground(args: &[std::ffi::OsString]) -> ExitCode {
+    use burrow_service::runtime_windows;
+    let options = match runtime_windows::parse_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "burrow-service run: {e}\n{}",
+                runtime_windows::OPTIONS_USAGE
+            );
+            return ExitCode::from(2);
+        }
+    };
+    init_logging();
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(SERVICE_WORKER_THREADS)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| {
+            rt.block_on(runtime_windows::run_foreground(options))
+                .map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("burrow-service run: {e}");
             ExitCode::from(1)
         }
     }
@@ -176,8 +220,8 @@ fn service_body(stop: tokio::sync::watch::Receiver<bool>) -> u32 {
 #[cfg(windows)]
 fn run(_cfg: Config) -> ExitCode {
     eprintln!(
-        "burrow-service: on Windows, run `burrow-service harness` (no admin), or \
-         `burrow-service install` and start the service"
+        "burrow-service: on Windows, run `burrow-service harness` (no admin), \
+         `burrow-service run` (elevated), or `burrow-service install` and start the service"
     );
     ExitCode::from(1)
 }

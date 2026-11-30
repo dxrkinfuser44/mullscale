@@ -218,6 +218,8 @@ impl MullvadControl for Fake {
                 device_id: "dev-share-001".into(),
                 key_generation: 3,
                 bound_factors: vec!["SMBIOS UUID".into()],
+                lease: false,
+                recent_takeovers: 0,
             }))
         } else {
             ready(Ok(crate::mullvad::share_ext::DaemonShareStatus {
@@ -226,6 +228,8 @@ impl MullvadControl for Fake {
                 device_id: String::new(),
                 key_generation: 0,
                 bound_factors: Vec::new(),
+                lease: false,
+                recent_takeovers: 0,
             }))
         }
     }
@@ -255,6 +259,8 @@ impl MullvadControl for Fake {
             device_id: "dev-share-001".into(),
             key_generation: 3,
             bound_factors: vec!["SMBIOS UUID".into()],
+            lease: false,
+            recent_takeovers: 0,
         }))
     }
     fn takeover_device_share(
@@ -270,6 +276,8 @@ impl MullvadControl for Fake {
             device_id: "dev-share-001".into(),
             key_generation: 4,
             bound_factors: vec!["SMBIOS UUID".into()],
+            lease: false,
+            recent_takeovers: 0,
         }))
     }
     fn leave_device_share(
@@ -355,6 +363,7 @@ fn harness_with(fake: Arc<Fake>) -> Harness {
         tailscaled: fake.clone(),
         localapi: fake.clone(),
         verifier: fake.clone(),
+        arbiter: None,
     };
     let (driver, handle) = Driver::new(
         DriverConfig {
@@ -678,6 +687,7 @@ async fn device_share_rpcs_acl_and_login_guard() {
             device_name: "Happy Seagull".into(),
             key_generation: 3,
             bound_factors: vec!["SMBIOS UUID".into()],
+            lease: false,
         },
     )
     .unwrap();

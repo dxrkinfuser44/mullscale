@@ -73,6 +73,16 @@ pub enum BlockReason {
     /// Retained for persisted states from older builds; current modes do not
     /// conflict with Mullvad lockdown.
     LockdownConflict,
+    /// Another VPN on this machine (the installed Mullvad app) is connected
+    /// or blocking, so Burrow's tunnel cannot work next to it. Waits for
+    /// [`Event::ExternalVpnChanged`] reporting it clear; never retried on a
+    /// timer and never resolved by acting on the other app.
+    ExternalVpnActive,
+    /// The shared (leased) Mullvad device could not be taken over before
+    /// connecting (stale, revoked, corrupt, or the daemon failed). Waits for
+    /// the user (takeover/leave, then connect or reconnect); never retried
+    /// on a timer.
+    DeviceShareBlocked,
 }
 
 impl BlockReason {
@@ -166,6 +176,16 @@ pub enum Event {
         /// New value.
         enabled: bool,
     },
+    /// The arbiter's view of another VPN on this machine changed (Windows:
+    /// the installed Mullvad app; `active` = connected, connecting, in an
+    /// error state, blocking, or unknown).
+    ExternalVpnChanged {
+        /// Whether the other VPN is active (Burrow must not connect).
+        active: bool,
+    },
+    /// The service refused to connect because the leased shared device could
+    /// not be taken (see [`BlockReason::DeviceShareBlocked`]).
+    DeviceLeaseRefused,
 
     // ---- Mullvad daemon observations --------------------------------------
     /// The Mullvad daemon is reachable and its state is known.
@@ -452,6 +472,9 @@ pub struct Orchestrator {
     retry_attempt: u32,
     c_direct_underlay: bool,
     exit_node_selected: bool,
+    /// Last arbiter report: another VPN is active. Not persisted; the
+    /// service re-reports it after boot.
+    external_vpn_active: bool,
 }
 
 impl Orchestrator {
@@ -481,6 +504,7 @@ impl Orchestrator {
             // no exit node so Mode D stays blocked).
             c_direct_underlay: false,
             exit_node_selected: false,
+            external_vpn_active: false,
         };
         let mut actions = vec![Action::StopTailscaled];
         if o.want_connected || o.lockdown_enabled {
@@ -593,6 +617,10 @@ impl Orchestrator {
             Event::LockdownSettingChanged { enabled } => {
                 Outcome::actions(self.on_lockdown_changed(enabled))
             }
+            Event::ExternalVpnChanged { active } => {
+                Outcome::actions(self.on_external_vpn_changed(active))
+            }
+            Event::DeviceLeaseRefused => Outcome::actions(self.on_device_lease_refused()),
             Event::MullvadDaemonUp => Outcome::actions(self.on_daemon_up()),
             Event::MullvadDaemonDown => Outcome::actions(self.on_daemon_down()),
             Event::TunnelUp => Outcome::actions(self.on_tunnel_up()),
@@ -655,6 +683,13 @@ impl Orchestrator {
         if !self.daemon_up {
             actions.push(Action::HoldMullvadBlocked);
             self.phase = Phase::Blocked(BlockReason::MullvadDaemonUnavailable);
+            return actions;
+        }
+        if self.external_vpn_active {
+            // Never connect next to an active VPN; keep our own block.
+            actions.push(Action::GuardMeshPolicy);
+            actions.push(Action::HoldMullvadBlocked);
+            self.phase = Phase::Blocked(BlockReason::ExternalVpnActive);
             return actions;
         }
         // Withdraw stale permits before the daemon (re)connects with them.
@@ -842,7 +877,7 @@ impl Orchestrator {
         self.retry_attempt = 0;
         self.tailscaled_restarts = 0;
         let mut actions = vec![Action::CancelRetry];
-        if self.daemon_up {
+        if self.daemon_up && !self.external_vpn_active {
             self.bump();
             self.tunnel_up = false;
             self.phase = Phase::ConnectingTunnel;
@@ -863,6 +898,43 @@ impl Orchestrator {
     // ---------------------------------------------------------------------
     // Daemon / tunnel observations
     // ---------------------------------------------------------------------
+
+    fn on_external_vpn_changed(&mut self, active: bool) -> Vec<Action> {
+        if active == self.external_vpn_active {
+            return Vec::new();
+        }
+        self.external_vpn_active = active;
+        if !self.want_connected {
+            return Vec::new();
+        }
+        if active {
+            return match self.phase {
+                // Already blocked: whatever re-runs the pipeline next goes
+                // through `begin`, which refuses to connect.
+                Phase::Stopped | Phase::Blocked(_) => Vec::new(),
+                _ => {
+                    let mut actions = vec![Action::CancelRetry];
+                    actions.extend(self.fail(BlockReason::ExternalVpnActive));
+                    actions
+                }
+            };
+        }
+        if self.phase == Phase::Blocked(BlockReason::ExternalVpnActive) {
+            self.retry_attempt = 0;
+            self.tailscaled_restarts = 0;
+            return self.begin();
+        }
+        Vec::new()
+    }
+
+    fn on_device_lease_refused(&mut self) -> Vec<Action> {
+        if !self.want_connected || self.phase == Phase::Stopped {
+            return Vec::new();
+        }
+        let mut actions = vec![Action::CancelRetry];
+        actions.extend(self.fail(BlockReason::DeviceShareBlocked));
+        actions
+    }
 
     fn on_daemon_up(&mut self) -> Vec<Action> {
         self.daemon_up = true;

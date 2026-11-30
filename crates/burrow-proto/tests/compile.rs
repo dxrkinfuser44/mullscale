@@ -221,6 +221,9 @@ impl v1::burrow_server::Burrow for Uninhabited {
     ) -> Rpc<v1::LeaveDeviceShareResponse> {
         match *self {}
     }
+    async fn adopt_device(&self, _: Request<v1::AdoptDeviceRequest>) -> Rpc<v1::DeviceShareStatus> {
+        match *self {}
+    }
 }
 
 #[test]

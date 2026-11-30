@@ -407,10 +407,76 @@ The factor-provider override must be compile-time test only, not an environment 
 
 Still open: shared medium (which ESP or data partition) and disk encryption (BitLocker / LUKS) on the target machine.
 
+## 9. Device lease (2026-11-30): one slot shared by installs that never run at once
+
+The vault design above keeps one *key* in sync. The lease design keeps one *device id*
+and lets each install hold its own key, taking the device over when it becomes active.
+It needs no shared medium and no private key ever leaves an install, so it is now the
+default; the vault stays as an optional later optimisation (no API call per switch).
+
+### 9.1 Why it works
+
+Mullvad counts devices, not keys. `PUT accounts/v1/devices/{id}/pubkey` replaces the key
+of an existing device without using a slot. Upstream daemons already "take the key back"
+when they find a different pubkey on their device (§1.2), so a stock install heals itself
+after another install has taken the device: it fails three connection attempts, validates,
+and rotates back. Burrow does the same thing on purpose and up front.
+
+### 9.2 Cases
+
+| Pair | How each side takes the device | Enrolment |
+|---|---|---|
+| **Same OS**: installed Mullvad app + burrow-vpnd | burrow-vpnd: lease take before each connect. Stock: its own validation after ~3 failed attempts (seconds) | One consented step: `burrow-service` reads device id and account number from the stock daemon's `GetDevice` (read-only RPC, held as `SecretString`, never logged or stored outside burrow-vpnd's `device.json`) and calls `AdoptDevice` on burrow-vpnd |
+| **Dual boot**: burrow-vpnd on both OSes | Each: lease take before each connect | Export a small bundle on OS 1 (device id + machine-factor hashes; **no key, no account number**), import on OS 2 and type the account number |
+| **Dual boot**: stock on one OS, burrow-vpnd on the other | burrow-vpnd: lease take. Stock: self-heal as above | As the row above, but the device id comes from the stock side's `mullvad account get` output, typed in |
+| Two machines | **Refused**: machine binding (SMBIOS factors, §2.2) must match on every take | — |
+
+The same-OS case also relies on the runtime arbiter
+([`side-by-side.md`](side-by-side.md) §3): burrow-vpnd never connects while the installed
+app is connecting or connected, so the two never use the device at the same time.
+
+### 9.3 Lease take (burrow-vpnd, `TakeDeviceLease`)
+
+1. Lease record present and machine factors match (checked by `burrow-service`, which
+   holds the enrolled factor hashes; mismatch ⇒ `WRONG_MACHINE`, block, no API call).
+2. `GET devices/{id}`. `DEVICE_NOT_FOUND` ⇒ `REVOKED`, block.
+3. Server pubkey == local pubkey ⇒ nothing to do.
+4. Otherwise generate a key, `PUT …/pubkey`, persist, connect. Relays can take a short
+   while to learn a new key; the normal connect retries cover it.
+
+### 9.4 Guards (lease mode)
+
+* Never `POST /devices` (no login, no new device), never `DELETE` the device unless the
+  user runs `leave --remove-device`.
+* Timed key rotation off; every take is a fresh key anyway.
+* Logout, factory reset and uninstall leave locally only (patch 0009 guards).
+* **Concurrent-use tripwire:** if the device is taken away *while this install is
+  connected* (handshakes stop, validation finds a foreign key) more than twice in 24 h,
+  stop re-taking and block `STALE`: two installs are fighting, which dual boot cannot
+  cause. The stock app's own 30-day rotation causes at most one such event a month.
+* `AdoptDevice` replaces this install's own previous device only with
+  `confirm_remove_current_device`, which frees that slot.
+
+### 9.5 Costs and limits
+
+* One key rotation per switch of the active install, plus a few seconds of failed
+  attempts on the stock side when it comes back.
+* Both installs are linkable as one device (as with any sharing).
+* Not approved by Mullvad (see the policy notice below); the owner accepted the risk.
+
 ## Implementation status & policy notice
 
 > **Policy notice:** Sharing one Mullvad device between OS installs is **not approved by Mullvad**. Account and device risk is the owner's; the guardrails in section 2.1 (hardware binding, no auto-register, no auto-rotate on unexplained mismatch, local-only transfer) are enforced by the core library.
 
 * **Core library (`crates/burrow-core/src/device_share/`, `crates/burrow-winsys/src/smbios.rs`):** implemented in Burrow's core crate rather than a separate fork crate.
 * **TPM 2.0:** out of scope for phase 1; `hwid::TpmFactorProvider` (`NoTpmProvider`) and `FactorKind::TpmHmac` provide the typed extension point for phase 4.
-* **Pending:** daemon patches (`mullvad-daemon`), `burrow.v1` service RPCs, CLI, and UI integration.
+* **Device lease (§9) in the daemon:** fork patch `0013` (`mullvad-daemon: device lease`).
+  `device-share.json` holds `{version: 1, mode: "lease", device_id, created, takeovers[], state}`
+  (no account number, no key; atomic temp+rename; unknown mode/version or corrupt ⇒ `CORRUPT`,
+  guards on, tunnel blocked). RPCs: `AdoptDevice`, `TakeDeviceLease`; `GetDeviceShareStatus`,
+  `TakeoverDeviceShare` (clears `STALE` for the expected id, then takes) and `LeaveDeviceShare`
+  (local leave; server delete only with `remove_device_from_account`) now work in lease mode.
+  `DeviceShareStatus` gained `mode = 6`, `recent_takeovers = 7`. Pure logic and tests:
+  `mullvad-types/src/device_lease.rs`. Machine-factor checks (§9.3 step 1) stay in `burrow-service`.
+* **Pending:** vault-mode daemon support (`Export`/`ImportDeviceShare` still unimplemented),
+  `burrow.v1` service RPCs, CLI, and UI integration.

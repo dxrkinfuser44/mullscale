@@ -21,6 +21,10 @@ pub struct ServiceShareRecord {
     pub device_name: String,
     pub key_generation: u64,
     pub bound_factors: Vec<String>,
+    /// The device is held as a lease (patch 0013): the driver takes it over
+    /// before every connect. Absent in records from older builds.
+    #[serde(default)]
+    pub lease: bool,
 }
 
 impl ServiceShareRecord {
@@ -30,6 +34,7 @@ impl ServiceShareRecord {
             device_name: st.device_name.clone(),
             key_generation: st.key_generation,
             bound_factors: st.bound_factors.clone(),
+            lease: st.lease,
         }
     }
 }

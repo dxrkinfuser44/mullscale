@@ -61,6 +61,25 @@ impl MullvadError {
             _ => MullvadError::Rejected(format!("{what}: {:?}: {msg}", status.code())),
         }
     }
+
+    /// Replaces a secret this request sent (e.g. an account number in a form
+    /// the pattern redactor does not recognise) wherever the error echoes it.
+    #[must_use]
+    pub fn without_secret(self, secret: &str) -> Self {
+        let scrub = |m: String| {
+            if secret.is_empty() {
+                m
+            } else {
+                m.replace(secret, "[REDACTED]")
+            }
+        };
+        match self {
+            MullvadError::Unavailable(m) => MullvadError::Unavailable(scrub(m)),
+            MullvadError::Rejected(m) => MullvadError::Rejected(scrub(m)),
+            MullvadError::Protocol(m) => MullvadError::Protocol(scrub(m)),
+            other => other,
+        }
+    }
 }
 
 /// Truncates untrusted text at a char boundary.
@@ -407,6 +426,24 @@ pub trait MullvadControl: Send + Sync + 'static {
         remove_device_from_account: bool,
         expected_device_id: String,
     ) -> BoxFut<'_, Result<(), MullvadError>>;
+    /// Adopts an existing device of the account as a lease (patch 0013).
+    /// The account number is never logged and never appears in errors.
+    fn adopt_device(
+        &self,
+        account: SecretString,
+        device_id: String,
+        confirm_remove_current_device: bool,
+    ) -> BoxFut<'_, Result<share_ext::DaemonShareStatus, MullvadError>> {
+        let _ = (account, device_id, confirm_remove_current_device);
+        Box::pin(async { Err(MullvadError::Unsupported("AdoptDevice")) })
+    }
+    /// Takes the leased device over before connecting (patch 0013). Returns
+    /// whether the key was rotated, and the resulting status.
+    fn take_device_lease(
+        &self,
+    ) -> BoxFut<'_, Result<(bool, share_ext::DaemonShareStatus), MullvadError>> {
+        Box::pin(async { Err(MullvadError::Unsupported("TakeDeviceLease")) })
+    }
 }
 
 impl fmt::Display for TunnelKind {

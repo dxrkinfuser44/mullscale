@@ -786,6 +786,14 @@ impl Burrow for HarnessService {
         authorize(&request, RpcClass::Mutate)?;
         Err(refused("device sharing"))
     }
+
+    async fn adopt_device(
+        &self,
+        request: Request<v1::AdoptDeviceRequest>,
+    ) -> Result<Response<v1::DeviceShareStatus>, Status> {
+        authorize(&request, RpcClass::Mutate)?;
+        Err(refused("device sharing"))
+    }
 }
 
 #[cfg(test)]

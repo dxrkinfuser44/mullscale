@@ -126,6 +126,24 @@ enum DeviceShareCommand {
     Takeover(DeviceShareTakeoverArgs),
     /// Leave the device share on this OS.
     Leave(DeviceShareLeaveArgs),
+    /// Adopt an existing device of the account as a lease (never creates one).
+    /// The account number is prompted for with hidden input (or read from
+    /// standard input), never taken from argv or the environment.
+    Adopt(DeviceShareAdoptArgs),
+}
+
+#[derive(Debug, Args)]
+struct DeviceShareAdoptArgs {
+    /// Windows: adopt the device the installed Mullvad VPN app is logged in
+    /// with (read-only; no account number prompt).
+    #[arg(long, conflicts_with = "device_id")]
+    from_installed_app: bool,
+    /// Existing device ID to adopt (required without --from-installed-app).
+    #[arg(long, required_unless_present = "from_installed_app")]
+    device_id: Option<String>,
+    /// Confirm deleting any existing device on this OS before adopting.
+    #[arg(long)]
+    confirm_remove_current_device: bool,
 }
 
 #[derive(Debug, Args)]
@@ -720,6 +738,8 @@ fn json_device_share_status(s: &v1::DeviceShareStatus) -> Value {
         "key_generation": s.key_generation,
         "bound_factors": s.bound_factors,
         "guidance": s.guidance,
+        "mode": if s.lease { "lease" } else { "" },
+        "recent_takeovers": s.recent_takeovers,
     })
 }
 
@@ -742,6 +762,12 @@ fn device_share_status_human(s: &v1::DeviceShareStatus) -> String {
     if !s.bound_factors.is_empty() {
         let factors: Vec<String> = s.bound_factors.iter().map(|f| field(f)).collect();
         out.push_str(&format!("; bound to: {}", factors.join(", ")));
+    }
+    if s.lease {
+        out.push_str(&format!(
+            "\nmode: lease ({} takeover(s) while connected in the last 24 h)",
+            s.recent_takeovers
+        ));
     }
     if !s.guidance.is_empty() {
         out.push_str(&format!("\n{}", field(&s.guidance)));
@@ -889,12 +915,22 @@ fn state_human(state: &v1::State) -> String {
     }
     let mode =
         grpc_mode(state.target_mode).map_or_else(|_| "unknown".to_owned(), |m| m.to_string());
-    format!(
+    let mut text = format!(
         "{} | Mode {} | lockdown {}",
         state_name(state),
         mode,
         if state.lockdown_enabled { "on" } else { "off" }
-    )
+    );
+    if external_vpn_active(state) {
+        text.push('\n');
+        text.push_str(burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT);
+    }
+    text
+}
+
+/// Burrow is blocked because the installed VPN app is active.
+fn external_vpn_active(state: &v1::State) -> bool {
+    state.block_reason == v1::BlockReason::ExternalVpnActive as i32
 }
 
 fn json_settings(s: &v1::Settings) -> Value {
@@ -1039,6 +1075,9 @@ async fn wait_for_state(
             .into_inner();
         while let Some(state) = stream.message().await.map_err(CliError::from_status)? {
             if state_name(&state) == "blocked" {
+                if external_vpn_active(&state) {
+                    return Err(CliError::new(4, burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT));
+                }
                 return Err(CliError::new(
                     4,
                     "operation entered fail-closed blocked state",
@@ -2250,6 +2289,31 @@ async fn execute(
                     device_share_status_human(&status),
                 )
             }
+            DeviceShareCommand::Adopt(args) => {
+                let (account_number, device_id) = if args.from_installed_app {
+                    (String::new(), String::new())
+                } else {
+                    let device_id = args
+                        .device_id
+                        .ok_or_else(|| CliError::invalid("pass --device-id"))?;
+                    (read_account_number(None)?, device_id)
+                };
+                let status = client
+                    .adopt_device(v1::AdoptDeviceRequest {
+                        account_number,
+                        device_id,
+                        confirm_remove_current_device: args.confirm_remove_current_device,
+                        from_installed_app: args.from_installed_app,
+                    })
+                    .await
+                    .map_err(CliError::from_status)?
+                    .into_inner();
+                output(
+                    json_mode,
+                    json_device_share_status(&status),
+                    device_share_status_human(&status),
+                )
+            }
             DeviceShareCommand::Leave(args) => {
                 let expected_device_id = match args.device_id {
                     Some(id) => id,
@@ -2856,6 +2920,12 @@ mod tests {
         ) -> Result<tonic::Response<v1::LeaveDeviceShareResponse>, Status> {
             Err(Status::unimplemented("leave_device_share"))
         }
+        async fn adopt_device(
+            &self,
+            _: tonic::Request<v1::AdoptDeviceRequest>,
+        ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
+            Err(Status::unimplemented("adopt_device"))
+        }
     }
 
     fn assert_ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -3285,6 +3355,15 @@ mod tests {
                 "update_settings:default_mode,allow_lan:false".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn external_vpn_block_is_explained() {
+        let mut state = test_state();
+        state.protection = v1::ProtectionStatus::Blocked as i32;
+        assert!(!state_human(&state).contains("installed Mullvad VPN app"));
+        state.block_reason = v1::BlockReason::ExternalVpnActive as i32;
+        assert!(state_human(&state).ends_with(burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT));
     }
 
     #[tokio::test]

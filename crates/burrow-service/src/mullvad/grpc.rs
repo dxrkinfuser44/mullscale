@@ -19,10 +19,11 @@ use super::mesh_ext::{
     SET_MESH_INTEGRATION_PATH,
 };
 use super::share_ext::{
-    DaemonShareStatus, DeviceShareConfirmMsg, DeviceShareExportMsg, DeviceShareExportRequestMsg,
-    DeviceShareImportRequestMsg, DeviceShareLeaveRequestMsg, DeviceShareStatusMsg,
-    EXPORT_DEVICE_SHARE_PATH, GET_DEVICE_SHARE_STATUS_PATH, IMPORT_DEVICE_SHARE_PATH,
-    LEAVE_DEVICE_SHARE_PATH, TAKEOVER_DEVICE_SHARE_PATH, vault_to_msg,
+    ADOPT_DEVICE_PATH, AdoptDeviceRequestMsg, DaemonShareStatus, DeviceShareConfirmMsg,
+    DeviceShareExportMsg, DeviceShareExportRequestMsg, DeviceShareImportRequestMsg,
+    DeviceShareLeaveRequestMsg, DeviceShareStatusMsg, EXPORT_DEVICE_SHARE_PATH,
+    GET_DEVICE_SHARE_STATUS_PATH, IMPORT_DEVICE_SHARE_PATH, LEAVE_DEVICE_SHARE_PATH,
+    TAKE_DEVICE_LEASE_PATH, TAKEOVER_DEVICE_SHARE_PATH, TakeDeviceLeaseResultMsg, vault_to_msg,
 };
 use super::{
     AccountDeviceInfo, AccountDeviceState, BoxFut, BoxStream, DaemonEvent, DaemonSettings,
@@ -68,6 +69,19 @@ impl GrpcMullvad {
         })
     }
 
+    /// Windows owned backend: a client for the pipe of the SCM service
+    /// `service`. On top of the pipe-owner check, every (re)connection
+    /// requires the pipe's server process to be that service's running
+    /// process and to run as `LocalSystem`.
+    #[cfg(windows)]
+    pub fn for_service(pipe: &Path, service: &str) -> Result<Self, MullvadError> {
+        let channel = connect_lazy_windows(pipe, Some(service.to_owned()))?;
+        Ok(Self {
+            channel,
+            socket: pipe.to_owned(),
+        })
+    }
+
     /// Socket path.
     pub fn socket(&self) -> &Path {
         &self.socket
@@ -76,6 +90,33 @@ impl GrpcMullvad {
     fn client(&self) -> ManagementServiceClient<Channel> {
         ManagementServiceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_BYTES)
+    }
+
+    /// Read-only `GetDevice`: the logged-in account number (as a secret)
+    /// and device id. Fails unless logged in with a device. Used on the
+    /// installed app's daemon (`crate::coexist`); never logs either value.
+    pub async fn logged_in_device(&self) -> Result<(SecretString, String), MullvadError> {
+        let ds = Self::call("GetDevice", self.client().get_device(())).await?;
+        if proto::device_state::State::try_from(ds.state).ok()
+            != Some(proto::device_state::State::LoggedIn)
+        {
+            return Err(MullvadError::Rejected(
+                "GetDevice: the installed app is not logged in".into(),
+            ));
+        }
+        let ad = ds
+            .device
+            .ok_or_else(|| MullvadError::Protocol("GetDevice: missing account".into()))?;
+        let account = SecretString::new(ad.account_number);
+        let id = ad
+            .device
+            .map(|d| d.id)
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .ok_or_else(|| MullvadError::Protocol("GetDevice: missing device id".into()))?;
+        if account.expose_secret().is_empty() {
+            return Err(MullvadError::Protocol("GetDevice: missing account".into()));
+        }
+        Ok((account, id))
     }
 
     async fn call<T, F>(what: &'static str, f: F) -> Result<T, MullvadError>
@@ -147,6 +188,11 @@ fn connect_lazy(socket: &Path) -> Result<Channel, MullvadError> {
 /// for a stopped daemon.
 #[cfg(windows)]
 fn connect_lazy(socket: &Path) -> Result<Channel, MullvadError> {
+    connect_lazy_windows(socket, None)
+}
+
+#[cfg(windows)]
+fn connect_lazy_windows(socket: &Path, service: Option<String>) -> Result<Channel, MullvadError> {
     use hyper_util::rt::TokioIo;
     use tonic::transport::{Endpoint, Uri};
 
@@ -158,7 +204,14 @@ fn connect_lazy(socket: &Path) -> Result<Channel, MullvadError> {
         Endpoint::from_static("http://burrow-vpnd.invalid").connect_timeout(Duration::from_secs(5));
     let channel = ep.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
         let name = name.clone();
-        async move { burrow_winsys::open_pipe_verified(&name).map(TokioIo::new) }
+        let service = service.clone();
+        async move {
+            let pipe = burrow_winsys::open_pipe_verified(&name)?;
+            if let Some(service) = service {
+                crate::scm::check_pipe_server(&pipe, &service)?;
+            }
+            Ok::<_, std::io::Error>(TokioIo::new(pipe))
+        }
     }));
     Ok(channel)
 }
@@ -660,6 +713,39 @@ impl MullvadControl for GrpcMullvad {
             };
             self.raw_unary::<_, ()>("LeaveDeviceShare", LEAVE_DEVICE_SHARE_PATH, msg)
                 .await
+        })
+    }
+
+    fn adopt_device(
+        &self,
+        account: SecretString,
+        device_id: String,
+        confirm_remove_current_device: bool,
+    ) -> BoxFut<'_, Result<DaemonShareStatus, MullvadError>> {
+        Box::pin(async move {
+            let msg = AdoptDeviceRequestMsg {
+                account_number: account.expose_secret().clone(),
+                device_id,
+                confirm_remove_current_device,
+            };
+            let resp: DeviceShareStatusMsg = self
+                .raw_unary("AdoptDevice", ADOPT_DEVICE_PATH, msg)
+                .await
+                .map_err(|e| e.without_secret(account.expose_secret()))?;
+            resp.into_status()
+        })
+    }
+
+    fn take_device_lease(&self) -> BoxFut<'_, Result<(bool, DaemonShareStatus), MullvadError>> {
+        Box::pin(async move {
+            let resp: TakeDeviceLeaseResultMsg = self
+                .raw_unary("TakeDeviceLease", TAKE_DEVICE_LEASE_PATH, ())
+                .await?;
+            let status = resp
+                .status
+                .ok_or_else(|| MullvadError::Protocol("TakeDeviceLease without status".into()))?
+                .into_status()?;
+            Ok((resp.rotated, status))
         })
     }
 }

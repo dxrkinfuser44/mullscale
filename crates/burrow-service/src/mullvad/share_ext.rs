@@ -23,6 +23,12 @@ pub const TAKEOVER_DEVICE_SHARE_PATH: &str =
     "/mullvad_daemon.management_interface.ManagementService/TakeoverDeviceShare";
 pub const LEAVE_DEVICE_SHARE_PATH: &str =
     "/mullvad_daemon.management_interface.ManagementService/LeaveDeviceShare";
+/// Patch 0013: adopt an existing device of the account (never creates one).
+pub const ADOPT_DEVICE_PATH: &str =
+    "/mullvad_daemon.management_interface.ManagementService/AdoptDevice";
+/// Patch 0013: take the leased device over before connecting.
+pub const TAKE_DEVICE_LEASE_PATH: &str =
+    "/mullvad_daemon.management_interface.ManagementService/TakeDeviceLease";
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct VaultLocatorMsg {
@@ -103,6 +109,39 @@ pub struct DeviceShareStatusMsg {
     pub key_generation: u64,
     #[prost(string, repeated, tag = "5")]
     pub bound_factors: Vec<String>,
+    /// Patch 0013: `"lease"`, or empty.
+    #[prost(string, tag = "6")]
+    pub mode: String,
+    /// Patch 0013: takeovers while connected in the last 24 h.
+    #[prost(uint32, tag = "7")]
+    pub recent_takeovers: u32,
+}
+
+/// Patch 0013 `AdoptDeviceRequest`. Carries the account number: never `Debug`-printed.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[prost(skip_debug)]
+pub struct AdoptDeviceRequestMsg {
+    #[prost(string, tag = "1")]
+    pub account_number: String,
+    #[prost(string, tag = "2")]
+    pub device_id: String,
+    #[prost(bool, tag = "3")]
+    pub confirm_remove_current_device: bool,
+}
+
+impl std::fmt::Debug for AdoptDeviceRequestMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdoptDeviceRequestMsg { .. }")
+    }
+}
+
+/// Patch 0013 `TakeDeviceLeaseResult`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct TakeDeviceLeaseResultMsg {
+    #[prost(bool, tag = "1")]
+    pub rotated: bool,
+    #[prost(message, optional, tag = "2")]
+    pub status: Option<DeviceShareStatusMsg>,
 }
 
 /// Service-side representation of the daemon's device-share status.
@@ -113,6 +152,10 @@ pub struct DaemonShareStatus {
     pub device_id: String,
     pub key_generation: u64,
     pub bound_factors: Vec<String>,
+    /// `true` when the daemon holds the device as a lease (patch 0013).
+    pub lease: bool,
+    /// Takeovers while connected in the last 24 h (lease only).
+    pub recent_takeovers: u32,
 }
 
 impl DeviceShareStatusMsg {
@@ -141,6 +184,8 @@ impl DeviceShareStatusMsg {
                 .take(16)
                 .map(|s| bounded(&s, 64))
                 .collect(),
+            lease: self.mode == "lease",
+            recent_takeovers: self.recent_takeovers,
         })
     }
 }

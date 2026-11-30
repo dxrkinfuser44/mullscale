@@ -6,12 +6,13 @@
 |---|---|---|
 | Host | systemd unit, `Type=notify` (`notify.rs`) | SCM service `burrow-service`, display name "Burrow Service", LocalSystem, auto-start (`winsvc.rs`) |
 | Install | packaging | `burrow-service install [OPTIONS]` (options validated, stored as launch args after `service-run`); `burrow-service uninstall` stops then deletes |
-| Entry | `runtime::run` | SCM launches `burrow-service service-run [OPTIONS]` → `winsvc::run` → `runtime_windows::run` |
+| Entry | `runtime::run` | SCM launches `burrow-service service-run [OPTIONS]` → `winsvc::run` → `runtime_windows::run`; `burrow-service run [OPTIONS]` runs the same body in an elevated console until Ctrl+C |
+| Backend | owned | `--backend owned` (default when the `BurrowVpnd` service is installed, or its state is unreadable) or `--backend harness` (installed apps, no guarantee; see [`harness-detect.md`](harness-detect.md)) |
 | Stop | SIGTERM/SIGINT | `Stop`/`Shutdown`/`Preshutdown` → `StopPending` → body shutdown → `Stopped` |
 
 Start-up order (both): driver boots first (tailscaled stopped, VPN daemon held blocked), then the API endpoint is created with its ACL, then readiness is reported.
 
-**Windows status:** `runtime_windows::run` currently refuses to start (exit code 1, no daemon touched) because the VPN-daemon pipe client, Windows LocalAPI client, LUID/SSID observation and the WFP verifier are not wired yet. SCM handling, the pipe listener and daemon adopt/start are implemented as building blocks.
+**Windows owned backend** ([`side-by-side.md`](side-by-side.md) §4, `runtime_windows::run_owned`): the API pipe is created first (first-instance only, so a second service fails before touching a daemon) but served only after the driver has booted. Then: `adopt_or_start("BurrowVpnd")` (retried with backoff; the driver stays `Blocked(MullvadDaemonUnavailable)` meanwhile); `GrpcMullvad::for_service` on `\\.\pipe\burrow-vpnd`, which on every connection requires a privileged pipe owner, the pipe's server PID to equal the SCM PID of `BurrowVpnd`, and that process to run as LocalSystem; the shared `Driver` with `WindowsTailscaledSupervisor`, `WindowsVerifier` and the arbiter (`coexist.rs`). State lives in `%ProgramData%\Burrow` with a protected DACL (SYSTEM, Administrators). Not yet built: SSID/uplink observation, the device lease of [`dual-boot-device.md`](dual-boot-device.md) §9, split-tunnel enforcement.
 
 ## IPC and ACL
 
@@ -25,12 +26,13 @@ Three layers on both platforms; the third is shared (`server/acl.rs::authorize`,
 
 There is no Windows operator group yet: an unelevated user is never an operator. The CLI connects to the pipe by default on Windows (`--socket` / `BURROW_SOCKET` override).
 
-The only `unsafe` code is in `crates/burrow-winsys` (pipe DACL creation, client identity, SCM dispatcher macro). It declares `unsafe_code = "deny"` with a module-level allow and `// SAFETY:` on every block; `burrow-service` keeps `forbid(unsafe_code)`.
+The only `unsafe` code is in `crates/burrow-winsys` (pipe DACL creation, client identity, SCM dispatcher macro; for the owned backend: pipe server PID and process user, private directory DACL, job object, read-only WFP filter enumeration, `GetIfTable2`). It declares `unsafe_code = "deny"` with a module-level allow and `// SAFETY:` on every block; `burrow-service` keeps `forbid(unsafe_code)`.
 
 ## Supervision
 
 * Linux: tailscaled is spawned with dedicated socket/state/TUN; never auto-restarted (orchestrator decides); the patched VPN daemon is optionally spawned (`--mullvad-bin`) and restarted with backoff.
-* Windows: both daemons are SCM services, adopted if running, else started (`runtime_windows::adopt_or_start`); names default to `burrow-vpnd` and `burrow-tailnetd` (no upstream branding in our names). tailscaled is stopped via `stop_service`; the VPN daemon is never stopped to change protection.
+* Windows (owned): the patched VPN daemon is the SCM service `BurrowVpnd` (the name patch 0001 registers), adopted if running, else started (`runtime_windows::adopt_or_start`); it is never stopped, also not at shutdown. Burrow's tailscaled (`burrow-tailnetd`) is **not** an SCM service: `tailscale/supervisor_windows.rs` spawns Burrow's bundled `tailscaled.exe` (`--tailscaled`, default next to `burrow-service.exe`; a path inside the installed Tailscale's directory is refused) as a child process in a kill-on-close job object, with the flags and environment of side-by-side.md §2.2 (userspace flavour while an installed `Tailscale` service exists, else `--tun=BurrowTailnet`). Readiness = LocalAPI status answers on its pipe; then `CorpDNS=false`. Stop = terminate + wait. Never auto-restarted; restarts after a crash are delayed by the same backoff as on Linux.
+* Windows (owned) arbiter: `coexist.rs` reads the installed Mullvad app (SCM state of `MullvadVPN`; version, tunnel state and settings over `\\.\pipe\Mullvad VPN` with the same pipe-server identity check against the `MullvadVPN` service) before every tunnel connect and every 2 s while a connection is wanted. If it is connected, connecting, in an error state, blocking (lockdown on), of an unverified version or unreadable, Burrow enters `Blocked(ExternalVpnActive)`: tailscaled stopped, own block kept, no timer retry; the pipeline re-runs when the arbiter reports it clear. Burrow never calls a mutating RPC on the installed app.
 
 ## Fail-closed sequence
 

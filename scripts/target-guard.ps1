@@ -56,8 +56,13 @@ if ($total -le $limit) {
 $msg = "target-guard: build output is $totalGB GB, over the $MaxGB GB cap; running cargo clean."
 if ($Hook) { [Console]::Error.WriteLine($msg) } else { Write-Host $msg }
 
-foreach ($t in $trees) {
+# Clean the largest tree first and stop as soon as the total fits, so a build
+# running in the other tree is left alone when possible.
+$remaining = $total
+foreach ($t in ($trees | Sort-Object { $_.Bytes } -Descending)) {
+    if ($remaining -le $limit) { break }
     if ($t.Bytes -eq 0 -or -not (Test-Path -LiteralPath $t.Manifest)) { continue }
+    $remaining -= $t.Bytes
     if ($PSCmdlet.ShouldProcess($t.Target, 'cargo clean')) {
         & cargo clean --manifest-path $t.Manifest --target-dir $t.Target 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $t.Target)) {

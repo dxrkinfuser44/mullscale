@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: build <build@localhost>
 Date: Sun, 29 Nov 2026 18:48:32 +1100
-Subject: [PATCH] mullvad-api: optionally send TLS SNI (BURROW_API_SEND_SNI) to
- pass SNI-gated TLS inspection
+Subject: [PATCH 11/13] mullvad-api: optionally send TLS SNI
+ (BURROW_API_SEND_SNI) to pass SNI-gated TLS inspection
 
 ---
  mullvad-api/src/tls_stream.rs | 6 +++++-

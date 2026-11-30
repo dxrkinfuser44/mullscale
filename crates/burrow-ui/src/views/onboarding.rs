@@ -73,6 +73,11 @@ pub fn render(
                     "■",
                     "The VPN is not available right now",
                 ),
+                Ok(v1::BlockReason::ExternalVpnActive) => (
+                    StatusTone::Lockdown,
+                    "■",
+                    burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT,
+                ),
                 _ if health == ServiceHealth::Live => {
                     (StatusTone::Neutral, "○", "No problem reported")
                 }

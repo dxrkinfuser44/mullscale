@@ -147,6 +147,53 @@ fn service_restart_resumes_only_after_daemon() {
 }
 
 #[test]
+fn external_vpn_refuses_connect_and_waits_without_retry() {
+    let (mut o, _) = booted(A, false, true);
+    h(&mut o, Event::MullvadDaemonUp);
+    assert!(h(&mut o, Event::ExternalVpnChanged { active: true }).is_empty());
+    let a = h(
+        &mut o,
+        Event::ConnectRequested {
+            mode: None,
+            confirmed_weaker: false,
+        },
+    );
+    assert!(!a.contains(&Action::ConnectMullvad), "{a:?}");
+    assert!(!a.iter().any(|x| matches!(x, Action::ScheduleRetry { .. })));
+    assert_blocked(&a, &o);
+    assert_eq!(o.phase(), Phase::Blocked(BlockReason::ExternalVpnActive));
+    assert!(!BlockReason::ExternalVpnActive.retryable());
+    // Reconnect and daemon restarts do not get around it.
+    assert!(!h(&mut o, Event::ReconnectRequested).contains(&Action::ReconnectMullvad));
+    assert!(!h(&mut o, Event::MullvadDaemonUp).contains(&Action::ConnectMullvad));
+    assert_eq!(o.phase(), Phase::Blocked(BlockReason::ExternalVpnActive));
+    // Clear: the pipeline re-runs from the start.
+    let a = h(&mut o, Event::ExternalVpnChanged { active: false });
+    assert!(a.contains(&Action::StopTailscaled));
+    assert!(a.contains(&Action::ConnectMullvad));
+    assert_eq!(o.phase(), Phase::ConnectingTunnel);
+}
+
+#[test]
+fn external_vpn_while_active_blocks_and_stops_tailscaled() {
+    for m in RoutingMode::ALL {
+        let mut o = drive_to_active(m);
+        let a = h(&mut o, Event::ExternalVpnChanged { active: true });
+        assert_blocked(&a, &o);
+        assert!(a.contains(&Action::GuardMeshPolicy));
+        assert!(!a.contains(&Action::DisconnectMullvad));
+        assert!(!a.iter().any(|x| matches!(x, Action::ScheduleRetry { .. })));
+        assert_eq!(o.phase(), Phase::Blocked(BlockReason::ExternalVpnActive));
+        // A repeated report changes nothing.
+        assert!(h(&mut o, Event::ExternalVpnChanged { active: true }).is_empty());
+        // Disconnect while blocked, then clear: stays stopped.
+        h(&mut o, Event::DisconnectRequested);
+        assert!(h(&mut o, Event::ExternalVpnChanged { active: false }).is_empty());
+        assert_eq!(o.phase(), Phase::Stopped);
+    }
+}
+
+#[test]
 fn weaker_mode_requires_confirmation() {
     let mut o = drive_to_active(A);
     let out = o.handle(Event::ModeChangeRequested {
@@ -507,6 +554,7 @@ enum Fuzz {
     NetChanged,
     InputsChanged,
     Retry(u8),
+    ExternalVpn(bool),
 }
 
 fn mode_strategy() -> impl Strategy<Value = RoutingMode> {
@@ -544,6 +592,7 @@ fn fuzz_strategy() -> impl Strategy<Value = Fuzz> {
         1 => Just(Fuzz::NetChanged),
         1 => Just(Fuzz::InputsChanged),
         2 => off.prop_map(Fuzz::Retry),
+        1 => prop_oneof![1 => Just(true), 3 => Just(false)].prop_map(Fuzz::ExternalVpn),
     ]
 }
 
@@ -566,6 +615,8 @@ struct Sim {
     /// Monitor: tunnel observed up (daemon up, no TunnelDown since).
     tunnel_observed_up: bool,
     daemon_observed_up: bool,
+    /// Monitor: the arbiter last reported another VPN active.
+    external_active: bool,
 }
 
 impl Sim {
@@ -581,6 +632,7 @@ impl Sim {
             permits: None,
             tunnel_observed_up: false,
             daemon_observed_up: false,
+            external_active: false,
         };
         s.apply_actions(&actions, None);
         assert!(!s.tailscaled_running, "boot must stop tailscaled");
@@ -660,6 +712,7 @@ impl Sim {
             Fuzz::Retry(o) => Event::RetryTimerFired {
                 attempt: self.last_retry_attempt.saturating_sub(u32::from(*o)),
             },
+            Fuzz::ExternalVpn(active) => Event::ExternalVpnChanged { active: *active },
         })
     }
 
@@ -727,6 +780,7 @@ impl Sim {
                 }
             }
             Event::HealthCheckFailed
+            | Event::DeviceLeaseRefused
             | Event::NetworkChanged
             | Event::PolicyInputsChanged
             | Event::DisconnectRequested
@@ -739,6 +793,12 @@ impl Sim {
             | Event::ExitNodeSelectionChanged { .. }
             | Event::LockdownSettingChanged { .. } => {
                 // Handled after the fact (depends on acceptance).
+            }
+            Event::ExternalVpnChanged { active } => {
+                if *active && !self.external_active {
+                    self.invalidate();
+                }
+                self.external_active = *active;
             }
             Event::HealthCheckPassed | Event::RetryTimerFired { .. } => {}
         }
@@ -813,6 +873,10 @@ impl Sim {
                 Action::GuardMeshPolicy => self.permits = None,
                 Action::ConnectMullvad | Action::ReconnectMullvad => {
                     assert!(self.o.snapshot().want_connected);
+                    assert!(
+                        !self.external_active,
+                        "{a:?} while another VPN is active; event {event:?}"
+                    );
                     if matches!(a, Action::ReconnectMullvad) {
                         self.tunnel_observed_up = false;
                     }
@@ -913,6 +977,7 @@ impl Sim {
                 *generation == before.generation
             }
             Event::ExitNodeSelectionChanged { selected: false } => before.mode == D,
+            Event::ExternalVpnChanged { active: true } => true,
             _ => false,
         };
         if connected && is_failure {
@@ -927,6 +992,23 @@ impl Sim {
 
     fn check_invariants(&self, e: &Event) {
         let s = self.o.snapshot();
+        if self.external_active {
+            assert!(
+                !s.tailscaled_permitted && !self.tailscaled_running,
+                "tailscaled allowed while another VPN is active after {e:?}"
+            );
+            assert!(
+                !matches!(
+                    s.phase,
+                    Phase::ConnectingTunnel
+                        | Phase::ApplyingPolicy
+                        | Phase::VerifyingPolicy
+                        | Phase::StartingTailscaled
+                        | Phase::Active
+                ),
+                "pipeline running while another VPN is active after {e:?}: {s:?}"
+            );
+        }
         if self.tailscaled_running {
             assert!(
                 s.tailscaled_permitted,
@@ -1060,6 +1142,7 @@ proptest! {
         prop_assert_eq!(sim.o.phase(), Phase::Active);
         sim.step(&Fuzz::ModeChange(to, true));
         for f in &mid { sim.step(f); }
+        sim.step(&Fuzz::ExternalVpn(false));
         sim.step(&Fuzz::DaemonUp);
         sim.step(&Fuzz::ExitNode(true));
         sim.step(&Fuzz::Connect(Some(to), true));

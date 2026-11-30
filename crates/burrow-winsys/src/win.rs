@@ -45,7 +45,7 @@ pub struct ClientIdentity {
 }
 
 /// Owns a `LocalAlloc`ed block (security descriptor or string).
-struct LocalSd(PSECURITY_DESCRIPTOR);
+pub(crate) struct LocalSd(pub(crate) PSECURITY_DESCRIPTOR);
 impl Drop for LocalSd {
     fn drop(&mut self) {
         // SAFETY: the pointer came from an API documented to allocate with
@@ -55,7 +55,7 @@ impl Drop for LocalSd {
 }
 
 /// Owns a kernel handle.
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         // SAFETY: the handle is a valid handle we opened and own; closed once.
@@ -63,7 +63,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -228,7 +228,7 @@ fn token_is_privileged(token: &OwnedHandle) -> io::Result<bool> {
     })
 }
 
-fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
+pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
     let user = token_info(token.0, TokenUser)?;
     // SAFETY: GetTokenInformation(TokenUser) filled `user` with a TOKEN_USER
     // whose first member is SID_AND_ATTRIBUTES; the buffer is aligned.
@@ -287,7 +287,7 @@ pub fn open_pipe(name: &str) -> io::Result<NamedPipeClient> {
     open_path(name)
 }
 
-fn open_path(name: &str) -> io::Result<NamedPipeClient> {
+pub(crate) fn open_path(name: &str) -> io::Result<NamedPipeClient> {
     let wide_name = wide(name);
     // SAFETY: `wide_name` is NUL-terminated and alive for the call; the
     // security attributes and template handle may be null.
@@ -375,7 +375,7 @@ pub fn open_pipe_verified(name: &str) -> io::Result<NamedPipeClient> {
     Ok(client)
 }
 
-fn require_owner(
+pub(crate) fn require_owner(
     client: NamedPipeClient,
     name: &str,
     allowed: impl FnOnce(&str) -> bool,

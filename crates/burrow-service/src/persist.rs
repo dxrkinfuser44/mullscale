@@ -97,7 +97,13 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), PersistError> {
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(io_err("chmod", dir))?;
     }
-    #[cfg(not(unix))]
+    // Windows: a private directory gets a protected DACL (the defaults
+    // under %ProgramData% let every user read).
+    #[cfg(windows)]
+    if mode & 0o077 == 0 {
+        burrow_winsys::protect_dir(dir).map_err(io_err("protect", dir))?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = mode;
     Ok(())
 }

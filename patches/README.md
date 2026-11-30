@@ -16,6 +16,15 @@ the `.patch` files are the reviewable, exported form. Analysis: [`docs/upstream/
    the pristine upstream commit in `PINNED_REV`, because nobody else can fetch the local patch
    commits. Builds reconstruct the patched tree from that commit plus these files.
 
+## Series notes
+
+* `0012`: Windows: separate WFP, adapter and split-tunnel resources from a stock Mullvad install,
+  so burrow-vpnd and the installed app can coexist on one machine.
+* `0013`: daemon device lease (`AdoptDevice` / `TakeDeviceLease`, design doc §9): adopt an existing
+  device id without creating a device, take it with a fresh key before connecting, never delete it
+  on logout, timed rotation off, and a concurrent-use tripwire (>2 takeovers while connected in
+  24 h ⇒ `STALE`, tunnel blocked).
+
 ## Building the daemon
 
 `bash scripts/build-mullvad-daemon.sh` (Linux) checks that the recorded submodule commit equals

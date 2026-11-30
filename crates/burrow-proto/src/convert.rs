@@ -103,6 +103,8 @@ impl From<BlockReason> for v1::BlockReason {
             BlockReason::TailscaledCrashLoop => v1::BlockReason::TailscaledCrashLoop,
             BlockReason::LockdownConflict => v1::BlockReason::LockdownConflict,
             BlockReason::ExitNodeUnavailable => v1::BlockReason::ExitNodeUnavailable,
+            BlockReason::ExternalVpnActive => v1::BlockReason::ExternalVpnActive,
+            BlockReason::DeviceShareBlocked => v1::BlockReason::DeviceShareBlocked,
         }
     }
 }

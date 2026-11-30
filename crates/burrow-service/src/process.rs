@@ -9,6 +9,84 @@ use std::time::Duration;
 
 #[cfg(unix)]
 pub use unix::*;
+#[cfg(windows)]
+pub use windows::*;
+
+/// Windows: children of the owned backend.
+#[cfg(windows)]
+mod windows {
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use burrow_core::redact::Redactor;
+    use tokio::io::{AsyncRead, BufReader};
+    use tokio::process::{Child, Command};
+
+    use super::{LogLine, read_capped_line, render_line};
+
+    /// `CREATE_NO_WINDOW`: no console for the child.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Spawns `bin args` with a scrubbed environment: only `SystemRoot`,
+    /// `windir`, `ProgramData`, a fixed `PATH` and `env`.
+    pub fn spawn(
+        tag: &'static str,
+        bin: &Path,
+        args: &[std::ffi::OsString],
+        env: &[(&str, std::ffi::OsString)],
+    ) -> std::io::Result<Child> {
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut path = system_root.clone();
+        path.push(r"\System32");
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env_clear()
+            .env("SystemRoot", &system_root)
+            .env("windir", &system_root)
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            cmd.env("ProgramData", pd);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(forward_lines(tag, out));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(forward_lines(tag, err));
+        }
+        Ok(child)
+    }
+
+    async fn forward_lines<R: AsyncRead + Unpin>(tag: &'static str, r: R) {
+        let redactor = Redactor::for_logs();
+        let mut reader = BufReader::new(r);
+        let mut buf = Vec::new();
+        while let Ok(Some(line)) = read_capped_line(&mut reader, &mut buf).await {
+            let text = match line {
+                LogLine::Complete => render_line(&redactor, &buf),
+                LogLine::Oversized => "[oversized line dropped]".to_owned(),
+            };
+            tracing::debug!(target: "burrow_service::child", child = tag, "{text}");
+        }
+    }
+
+    /// Terminates the child and waits up to `grace` for it to be reaped.
+    /// Returns `true` only if it is confirmed gone. (Windows has no SIGTERM
+    /// for a console-less child; tailscaled's state is crash-safe.)
+    pub async fn terminate(child: &mut Child, grace: Duration) -> bool {
+        matches!(tokio::time::timeout(grace, child.kill()).await, Ok(Ok(())))
+            || matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
 
 #[cfg(unix)]
 mod unix {
@@ -119,14 +197,14 @@ mod unix {
 }
 
 /// Longest child log line forwarded (after redaction).
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const MAX_LOG_LINE: usize = 1024;
 /// Most bytes buffered for one child line; longer lines are dropped whole, so
 /// a secret is never cut before the redactor sees it.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 const MAX_LINE_READ: usize = 64 * 1024;
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogLine {
     /// The buffer holds the whole line.
@@ -137,7 +215,7 @@ enum LogLine {
 
 /// Reads one line into `buf` (without the newline), never buffering more than
 /// [`MAX_LINE_READ`] bytes. `None` at end of stream.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
     r: &mut R,
     buf: &mut Vec<u8>,
@@ -175,7 +253,7 @@ async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
 
 /// Redacts the whole line, then truncates. The order matters: truncating
 /// first would cut a secret so that the patterns no longer match it.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn render_line(redactor: &burrow_core::redact::Redactor, line: &[u8]) -> String {
     let line = String::from_utf8_lossy(line);
     let redacted = redactor.redact(line.trim_end_matches('\r')).text;

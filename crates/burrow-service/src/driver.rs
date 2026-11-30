@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use burrow_core::device_share::state::ShareState;
 use burrow_core::mode::{RoutingMode, check_mode_request};
 use burrow_core::orchestrator::{
     Action, Event, Orchestrator, OrchestratorConfig, PersistedIntent, Phase, Snapshot,
@@ -42,6 +43,7 @@ use burrow_proto::v1;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::coexist::ExternalVpnProbe;
 use crate::mullvad::{
     DaemonSettings, MeshConfig, MullvadControl, MullvadError, RelayLocation, TunnelInfo, TunnelKind,
 };
@@ -220,6 +222,9 @@ pub enum Input {
     TailnetStatus(Option<Box<TailnetStatus>>),
     /// Observed uplinks.
     Network(Vec<ObservedLink>),
+    /// Arbiter report: another VPN on this machine is active (`true`) or
+    /// clear (`false`). See [`crate::coexist`].
+    ExternalVpn(bool),
     /// Client command.
     Command(Command, oneshot::Sender<Result<Reply, CommandError>>),
     /// Graceful shutdown; replies when done, with whether the VPN daemon was
@@ -319,6 +324,9 @@ pub struct Deps {
     pub localapi: Arc<dyn LocalApi>,
     /// Live-state verifier.
     pub verifier: Arc<dyn LiveVerifier>,
+    /// Arbiter consulted before every tunnel connect (Windows owned
+    /// backend); `None` where no other VPN can interfere.
+    pub arbiter: Option<Arc<dyn ExternalVpnProbe>>,
 }
 
 impl std::fmt::Debug for Deps {
@@ -620,6 +628,7 @@ impl Driver {
             }
             Action::DisconnectMullvad => {
                 self.connect_deferred_for_lockdown = None;
+                self.notices.remove("device_share_blocked");
                 // With a tailscaled that may still be running, lockdown must
                 // be confirmed before the tunnel goes, and stays afterwards.
                 if self.stop_failed && !self.assert_lockdown().await {
@@ -945,7 +954,98 @@ impl Driver {
         }
     }
 
+    /// Arbiter report (watch task or pre-connect probe).
+    fn on_external_vpn(&mut self, active: bool) {
+        if active {
+            self.notice(
+                v1::Severity::Error,
+                "external_vpn_active",
+                burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT,
+            );
+        } else {
+            self.notices.remove("external_vpn_active");
+        }
+        self.feed(Event::ExternalVpnChanged { active });
+    }
+
+    /// Asks the arbiter right before a connect. `true` = refused: another
+    /// VPN is active and the orchestrator has been told (it blocks).
+    async fn external_vpn_refuses(&mut self) -> bool {
+        let Some(arbiter) = self.deps.arbiter.clone() else {
+            return false;
+        };
+        let verdict = arbiter.probe().await;
+        if let crate::coexist::Verdict::Active(why) = verdict {
+            tracing::warn!(why, "not connecting: another VPN is active");
+            self.on_external_vpn(true);
+            return true;
+        }
+        false
+    }
+
+    /// With a leased shared device (persisted share record), takes the lease
+    /// before every connect. `false` = refused: the orchestrator has been told
+    /// (it blocks, stops tailscaled and keeps Mullvad holding its block).
+    /// Fails closed: an unreadable record or any error refuses.
+    async fn device_lease_taken(&mut self) -> bool {
+        let lease = match crate::share::load_share_record(&self.store) {
+            crate::share::ShareRecordPresence::Missing => false,
+            crate::share::ShareRecordPresence::Present(rec) => rec.lease,
+            crate::share::ShareRecordPresence::Corrupt(why) => {
+                tracing::error!(%why, "device-share record unreadable; not connecting");
+                self.lease_refused(ShareState::Corrupt, None);
+                return false;
+            }
+        };
+        if !lease {
+            self.notices.remove("device_share_blocked");
+            return true;
+        }
+        match self.deps.mullvad.take_device_lease().await {
+            Ok((rotated, st)) if st.state == ShareState::Healthy => {
+                tracing::info!(
+                    rotated,
+                    recent_takeovers = st.recent_takeovers,
+                    "device lease taken"
+                );
+                self.notices.remove("device_share_blocked");
+                true
+            }
+            Ok((_, st)) => {
+                tracing::error!(state = ?st.state, "device lease not taken; not connecting");
+                self.lease_refused(st.state, None);
+                false
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "TakeDeviceLease failed; not connecting");
+                self.lease_refused(ShareState::Corrupt, Some(&e.to_string()));
+                false
+            }
+        }
+    }
+
+    fn lease_refused(&mut self, state: ShareState, error: Option<&str>) {
+        let guidance = crate::share::share_guidance(state);
+        let guidance = if guidance.is_empty() {
+            crate::share::share_guidance(ShareState::Corrupt)
+        } else {
+            guidance
+        };
+        let message = match error {
+            Some(e) => format!("Could not take the shared device: {e}. {guidance}"),
+            None => guidance.to_owned(),
+        };
+        self.notice(v1::Severity::Error, "device_share_blocked", &message);
+        self.feed(Event::DeviceLeaseRefused);
+    }
+
     async fn start_mullvad_tunnel(&mut self, reconnect: bool) {
+        if self.external_vpn_refuses().await {
+            return;
+        }
+        if !self.device_lease_taken().await {
+            return;
+        }
         let result = if reconnect {
             self.deps.mullvad.reconnect_tunnel().await
         } else {
@@ -1168,6 +1268,7 @@ impl Driver {
             }
             Input::TailnetStatus(s) => self.tailnet = s.map(|b| *b),
             Input::Network(links) => self.on_network(links).await,
+            Input::ExternalVpn(active) => self.on_external_vpn(active),
             Input::Command(c, reply) => {
                 let r = self.on_command(c).await;
                 // Publish first so the reply's caller reads the new state.

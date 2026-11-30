@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coexist;
 pub mod config;
 pub mod detect;
 pub mod driver;
@@ -43,8 +44,12 @@ pub mod tailscale;
 pub mod notify;
 #[cfg(target_os = "linux")]
 pub mod runtime;
+#[cfg(any(target_os = "linux", windows))]
+pub mod runtime_common;
 #[cfg(windows)]
 pub mod runtime_windows;
+#[cfg(windows)]
+pub mod scm;
 #[cfg(windows)]
 pub mod winsvc;
 

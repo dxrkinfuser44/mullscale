@@ -24,6 +24,8 @@ const AUTH_URL_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct LocalApiClient {
     socket: PathBuf,
+    /// Burrow's own tailscaled: MagicDNS (`CorpDNS`) is always off.
+    no_magic_dns: bool,
 }
 
 impl LocalApiClient {
@@ -31,7 +33,27 @@ impl LocalApiClient {
     pub fn new(socket: &Path) -> Self {
         Self {
             socket: socket.to_owned(),
+            no_magic_dns: false,
         }
+    }
+
+    /// Keeps MagicDNS off: every `up` sends `CorpDNS=false`
+    /// (`docs/design/side-by-side.md` §2.2). Only for Burrow's own tailscaled,
+    /// never for an installed one.
+    pub fn without_magic_dns(mut self) -> Self {
+        self.no_magic_dns = true;
+        self
+    }
+
+    /// Sets `CorpDNS=false` through the prefs endpoint.
+    pub async fn disable_magic_dns(&self) -> Result<(), LocalApiError> {
+        self.request(
+            http::Method::PATCH,
+            "/localapi/v0/prefs",
+            Some(json!({"CorpDNSSet": true, "CorpDNS": false})),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Issues a request; returns the body of a 2xx response.
@@ -68,7 +90,9 @@ impl LocalApiClient {
         exchange(stream, method, path, body).await
     }
 
-    /// Windows: only the fixed tailscaled pipe, verified before use.
+    /// Windows: the installed tailscaled's fixed pipe, or Burrow's own one;
+    /// both live under `ProtectedPrefix\Administrators` and are verified
+    /// (privileged owner) before use. Any other path is refused.
     #[cfg(windows)]
     async fn request_inner(
         &self,
@@ -76,8 +100,13 @@ impl LocalApiClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<bytes::Bytes, LocalApiError> {
-        let _ = &self.socket;
-        let pipe = burrow_winsys::open_tailscaled_pipe().map_err(|e| unavailable(&e))?;
+        let name = self.socket.to_str().unwrap_or_default();
+        let pipe = if name == burrow_winsys::TAILSCALED_PIPE {
+            burrow_winsys::open_tailscaled_pipe()
+        } else {
+            burrow_winsys::open_admin_pipe(name)
+        }
+        .map_err(|e| unavailable(&e))?;
         exchange(pipe, method, path, body).await
     }
 
@@ -197,6 +226,13 @@ pub fn start_body(mut prefs: Value, opts: &UpOptions) -> Result<Value, LocalApiE
     Ok(body)
 }
 
+/// Turns MagicDNS off in a `Start` body built by [`start_body`].
+pub fn force_no_magic_dns(body: &mut Value) {
+    if let Some(prefs) = body.get_mut("UpdatePrefs").and_then(Value::as_object_mut) {
+        prefs.insert("CorpDNS".into(), Value::Bool(false));
+    }
+}
+
 impl LocalApi for LocalApiClient {
     fn status(&self) -> BoxFut<'_, Result<TailnetStatus, LocalApiError>> {
         Box::pin(async move {
@@ -219,7 +255,10 @@ impl LocalApi for LocalApiClient {
     fn up(&self, opts: UpOptions) -> BoxFut<'_, Result<Option<String>, LocalApiError>> {
         Box::pin(async move {
             let prefs = self.raw_prefs().await?;
-            let body = start_body(prefs, &opts)?;
+            let mut body = start_body(prefs, &opts)?;
+            if self.no_magic_dns {
+                force_no_magic_dns(&mut body);
+            }
             self.request(http::Method::POST, "/localapi/v0/start", Some(body))
                 .await?;
             let status = self.status().await?;
@@ -282,6 +321,16 @@ impl LocalApi for LocalApiClient {
 mod tests {
     use super::*;
     use burrow_core::redact::SecretString;
+
+    #[test]
+    fn magic_dns_can_be_forced_off() {
+        let prefs = json!({"CorpDNS": true, "WantRunning": false});
+        let mut b = start_body(prefs, &UpOptions::default()).unwrap();
+        assert_eq!(b["UpdatePrefs"]["CorpDNS"], true, "kept by default");
+        force_no_magic_dns(&mut b);
+        assert_eq!(b["UpdatePrefs"]["CorpDNS"], false);
+        assert_eq!(b["UpdatePrefs"]["WantRunning"], true);
+    }
 
     #[test]
     fn start_body_preserves_unmanaged_prefs_and_drops_persist() {

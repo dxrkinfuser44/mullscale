@@ -24,6 +24,10 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Fully-qualified protobuf package name of this API version.
 pub const API_PACKAGE: &str = "burrow.v1";
 
+/// User-facing explanation of [`v1::BlockReason::ExternalVpnActive`], shared
+/// by the service notice, the CLI and the UI.
+pub const EXTERNAL_VPN_ACTIVE_TEXT: &str = "The installed Mullvad VPN app is connected or blocking. Disconnect it (or turn off its lockdown) to use Burrow's tunnel.";
+
 /// Fully-qualified gRPC service name.
 pub const SERVICE_NAME: &str = "burrow.v1.Burrow";
 
