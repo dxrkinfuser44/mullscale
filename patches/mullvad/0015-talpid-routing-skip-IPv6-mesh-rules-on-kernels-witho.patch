@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:40:34 +0000
+Subject: [PATCH 15/15] talpid-routing: skip IPv6 mesh rules on kernels without
+ IPv6
+
+SetMeshIntegration failed outright with EAFNOSUPPORT on a kernel booted
+without IPv6 (ipv6.disable=1): the IPv6 guard/permit rules cannot be
+added there. Such a kernel carries no IPv6 traffic, so the rule has
+nothing to route or guard; skip it with a warning and keep the IPv4
+rules, instead of leaving the mesh integration unapplied.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ talpid-routing/src/unix/linux.rs | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/talpid-routing/src/unix/linux.rs b/talpid-routing/src/unix/linux.rs
+index 08ddc9e3e6..50cd073496 100644
+--- a/talpid-routing/src/unix/linux.rs
++++ b/talpid-routing/src/unix/linux.rs
+@@ -361,13 +361,20 @@ impl RouteManagerImpl {
+ 
+         for rule in &rules {
+             log::debug!("Adding mesh routing rule: {rule:?}");
+-            let mut req =
+-                NetlinkMessage::from(RouteNetlinkMessage::NewRule(mesh_rule_message(rule)));
++            let message = mesh_rule_message(rule);
++            let ipv6 = message.header.family == AddressFamily::Inet6;
++            let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRule(message));
+             req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+ 
+             let mut response = self.handle.request(req).map_err(Error::Netlink)?;
+             while let Some(message) = response.next().await {
+                 if let NetlinkPayload::Error(error) = message.payload {
++                    // A kernel without IPv6 (ipv6.disable=1) cannot carry IPv6
++                    // traffic, so an IPv6 rule has nothing to route or guard.
++                    if ipv6 && error.raw_code() == -libc::EAFNOSUPPORT {
++                        log::warn!("IPv6 is unavailable; skipping mesh routing rule {rule:?}");
++                        break;
++                    }
+                     return Err(Error::Netlink(rtnetlink::Error::NetlinkError(error)));
+                 }
+             }

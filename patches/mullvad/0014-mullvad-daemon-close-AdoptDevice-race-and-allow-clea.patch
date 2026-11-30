@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 21:48:10 +1100
-Subject: [PATCH 14/14] mullvad-daemon: close AdoptDevice race and allow
+Subject: [PATCH 14/15] mullvad-daemon: close AdoptDevice race and allow
  clearing an unusable share record
 
 AdoptDevice race: the handle used to check the preconditions, GET the
