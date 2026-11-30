@@ -1,0 +1,110 @@
+name: Linux Leak Tests
+
+# Real patched VPN daemon + burrow-service in isolated network namespaces
+# (tests/linux/ci/e2e.sh): fail-closed boot and lockdown checked at the wire,
+# mesh routing rules, crash/restart, socket ACL, CLI refusals. No VPN account
+# is used, so a connected tunnel is out of scope here.
+#
+# The older scenario scripts in tests/linux/tests/ need a connected tunnel to
+# a relay and are kept for a machine with an account; they are not run here.
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths:
+      - "crates/**"
+      - "tests/linux/**"
+      - "patches/**"
+      - "third_party/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/leak-tests.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "tests/linux/**"
+      - "patches/**"
+      - "third_party/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/leak-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  netns-e2e:
+    name: Network-namespace end-to-end (Ubuntu, patched daemon)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # The daemon is built from the pinned upstream tree plus the patches.
+          submodules: true
+
+      - name: Install build and netns tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler libprotobuf-dev libdbus-1-dev libnftnl-dev libmnl-dev pkg-config \
+            iproute2 nftables tcpdump iputils-ping netcat-openbsd jq
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Restore built daemon
+        id: daemon-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: target/bundle/x86_64-unknown-linux-gnu/burrow-mullvad-daemon*
+          key: linux-daemon-v1-${{ hashFiles('docs/upstream/PINNED_REV', 'patches/mullvad/*.patch', 'scripts/build-mullvad-daemon.sh', 'scripts/ci/repro-env.sh', 'scripts/ci/apply-patches.sh') }}
+
+      - name: Build the patched daemon
+        if: steps.daemon-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-mullvad-daemon.sh
+
+      - name: Save built daemon
+        if: steps.daemon-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: target/bundle/x86_64-unknown-linux-gnu/burrow-mullvad-daemon*
+          key: linux-daemon-v1-${{ hashFiles('docs/upstream/PINNED_REV', 'patches/mullvad/*.patch', 'scripts/build-mullvad-daemon.sh', 'scripts/ci/repro-env.sh', 'scripts/ci/apply-patches.sh') }}
+
+      - name: Fetch tailscaled (checksum-verified)
+        run: bash scripts/ci/fetch-tailscaled.sh
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build burrow-service and the CLI
+        run: cargo build --locked -p burrow-service -p burrow-cli
+
+      - name: Run the netns end-to-end suite
+        run: |
+          set -euo pipefail
+          b="$PWD/target/bundle/x86_64-unknown-linux-gnu"
+          sudo bash tests/linux/ci/e2e.sh \
+            --daemon "$b/burrow-mullvad-daemon" \
+            --tailscaled "$b/tailscaled" \
+            --service "$PWD/target/debug/burrow-service" \
+            --cli "$PWD/target/debug/burrow" \
+            --out "$RUNNER_TEMP/linux-e2e"
+
+      - name: Upload logs and captures
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: linux-e2e-logs
+          path: ${{ runner.temp }}/linux-e2e
+          if-no-files-found: ignore

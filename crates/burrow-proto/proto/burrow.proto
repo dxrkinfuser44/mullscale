@@ -1,0 +1,824 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// burrow.v1: the API that burrow-service exposes to unprivileged clients
+// (GPUI app, tray, `burrow` CLI) over an ACL-protected local IPC endpoint
+// (Unix socket with owner/group permissions on Linux, named pipe with an
+// explicit DACL on Windows).
+//
+// Contract rules (see docs/design/architecture.md):
+//  * Every enum's zero value is *_UNSPECIFIED. The service MUST reject a
+//    request that carries an UNSPECIFIED value where a choice is required
+//    (INVALID_ARGUMENT). It never interprets UNSPECIFIED as a default that
+//    weakens protection.
+//  * The service authorizes every mutating RPC individually
+//    (PERMISSION_DENIED for callers outside the configured group/ACL).
+//  * Fields marked "SENSITIVE" must never be logged, echoed in errors, or
+//    included in diagnostics.
+//  * Validation is performed by the service using burrow-core; a malformed
+//    request is rejected (INVALID_ARGUMENT with a ValidationError detail
+//    rendered in the status message). The service never "repairs" a request
+//    by broadening an exclusion.
+
+syntax = "proto3";
+
+package burrow.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service Burrow {
+  // ---- State & events ------------------------------------------------------
+  rpc GetState(GetStateRequest) returns (State);
+  // Server stream: the current State immediately, then every change.
+  rpc SubscribeState(SubscribeStateRequest) returns (stream State);
+  // Server stream of discrete events (notifications, policy events, errors).
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream Event);
+
+  // ---- Connection lifecycle ------------------------------------------------
+  // Named StartConnection/StopConnection (not Connect/Disconnect) because a
+  // `Connect` RPC would collide with tonic's generated `BurrowClient::connect`.
+  rpc StartConnection(StartConnectionRequest) returns (StartConnectionResponse);
+  rpc StopConnection(StopConnectionRequest) returns (StopConnectionResponse);
+  rpc Reconnect(ReconnectRequest) returns (ReconnectResponse);
+  rpc SetRoutingMode(SetRoutingModeRequest) returns (SetRoutingModeResponse);
+
+  // ---- Relays / location ---------------------------------------------------
+  rpc ListRelays(ListRelaysRequest) returns (ListRelaysResponse);
+  rpc SetLocation(SetLocationRequest) returns (SetLocationResponse);
+
+  // ---- Mesh integration (patched daemon `SetMeshIntegration`) ---------------
+  rpc SetMeshIntegration(SetMeshIntegrationRequest) returns (SetMeshIntegrationResponse);
+
+  // ---- Tailnet ---------------------------------------------------------------
+  rpc GetTailnetStatus(GetTailnetStatusRequest) returns (TailnetStatus);
+  rpc TailnetUp(TailnetUpRequest) returns (TailnetUpResponse);
+  rpc TailnetDown(TailnetDownRequest) returns (TailnetDownResponse);
+  rpc ListTailnetPeers(ListTailnetPeersRequest) returns (ListTailnetPeersResponse);
+  rpc SetExitNode(SetExitNodeRequest) returns (SetExitNodeResponse);
+
+  // ---- Settings --------------------------------------------------------------
+  rpc GetSettings(GetSettingsRequest) returns (Settings);
+  rpc UpdateSettings(UpdateSettingsRequest) returns (Settings);
+
+  // ---- Per-network (SSID) profiles -----------------------------------------
+  rpc ListNetworkProfiles(ListNetworkProfilesRequest) returns (ListNetworkProfilesResponse);
+  rpc CreateNetworkProfile(CreateNetworkProfileRequest) returns (NetworkProfile);
+  rpc UpdateNetworkProfile(UpdateNetworkProfileRequest) returns (NetworkProfile);
+  rpc DeleteNetworkProfile(DeleteNetworkProfileRequest) returns (DeleteNetworkProfileResponse);
+
+  // ---- Split tunnel rules -----------------------------------------------------
+  rpc ListSplitTunnelRules(ListSplitTunnelRulesRequest) returns (ListSplitTunnelRulesResponse);
+  rpc CreateSplitTunnelRule(CreateSplitTunnelRuleRequest) returns (SplitTunnelRule);
+  // Replaces the rule identified by `rule_id`; the new rule gets a new
+  // canonical id derived from its content.
+  rpc UpdateSplitTunnelRule(UpdateSplitTunnelRuleRequest) returns (SplitTunnelRule);
+  rpc DeleteSplitTunnelRule(DeleteSplitTunnelRuleRequest) returns (DeleteSplitTunnelRuleResponse);
+  // Dry-run validation of a candidate rule set (no state change).
+  rpc ValidateSplitTunnelRules(ValidateSplitTunnelRulesRequest) returns (ValidateSplitTunnelRulesResponse);
+
+  // ---- Inspection / verification -------------------------------------------
+  // Explains which path a given flow would take under the active policy.
+  rpc InspectPath(InspectPathRequest) returns (PathInspection);
+  rpc RunLeakCheck(RunLeakCheckRequest) returns (LeakCheckReport);
+
+  // ---- Diagnostics -------------------------------------------------------------
+  rpc ExportDiagnostics(ExportDiagnosticsRequest) returns (DiagnosticsBundle);
+
+  // ---- Account / device ----------------------------------------------------
+  rpc LoginAccount(LoginAccountRequest) returns (AccountStatus);
+  rpc LogoutAccount(LogoutAccountRequest) returns (LogoutAccountResponse);
+  rpc GetAccountStatus(GetAccountStatusRequest) returns (AccountStatus);
+
+  // ---- Device share (dual-boot) --------------------------------------------
+  rpc GetDeviceShareStatus(GetDeviceShareStatusRequest) returns (DeviceShareStatus);
+  rpc ExportDeviceShare(ExportDeviceShareRequest) returns (ExportDeviceShareResponse);
+  rpc ImportDeviceShare(ImportDeviceShareRequest) returns (DeviceShareStatus);
+  rpc TakeoverDeviceShare(TakeoverDeviceShareRequest) returns (DeviceShareStatus);
+  rpc LeaveDeviceShare(LeaveDeviceShareRequest) returns (LeaveDeviceShareResponse);
+  // Adopts an existing device of the account as a lease (never creates one).
+  rpc AdoptDevice(AdoptDeviceRequest) returns (DeviceShareStatus);
+}
+
+// =============================================================================
+// Enums
+// =============================================================================
+
+// Routing modes. Precise semantics: docs/design/modes.md.
+enum RoutingMode {
+  ROUTING_MODE_UNSPECIFIED = 0;
+  // Shielded mesh: Mullvad connected with lockdown; tailscaled underlay is
+  // forced through the Mullvad tunnel; tailnet traffic only via the tailnet
+  // interface.
+  ROUTING_MODE_A = 1;
+  // Split mesh: Mullvad connected with lockdown for everything except the
+  // tailscaled underlay, which is excluded from the tunnel. WEAKER than A.
+  ROUTING_MODE_B = 2;
+  // Mullvad-backed exit node: this device advertises itself as an exit node;
+  // forwarded traffic exits through Mullvad. Tailscale underlay is shielded
+  // through Mullvad by default.
+  ROUTING_MODE_C = 3;
+  // Tailnet exit over Mullvad: internet traffic uses the selected Tailscale
+  // exit node, while Tailscale's underlay stays inside Mullvad. Lockdown stays
+  // enabled.
+  ROUTING_MODE_D = 4;
+}
+
+enum OrchestratorPhase {
+  ORCHESTRATOR_PHASE_UNSPECIFIED = 0;
+  ORCHESTRATOR_PHASE_STOPPED = 1;
+  ORCHESTRATOR_PHASE_CONNECTING_TUNNEL = 2;
+  ORCHESTRATOR_PHASE_APPLYING_POLICY = 3;
+  ORCHESTRATOR_PHASE_VERIFYING_POLICY = 4;
+  ORCHESTRATOR_PHASE_STARTING_TAILSCALED = 5;
+  ORCHESTRATOR_PHASE_ACTIVE = 6;
+  ORCHESTRATOR_PHASE_BLOCKED = 7;
+}
+
+// User-facing protection summary derived from the phase and mode.
+enum ProtectionStatus {
+  PROTECTION_STATUS_UNSPECIFIED = 0;
+  // Mode policy applied and verified; traffic flows per mode.
+  PROTECTION_STATUS_PROTECTED = 1;
+  // Fail-closed: traffic blocked, tailscaled stopped.
+  PROTECTION_STATUS_BLOCKED = 2;
+  // Transitioning; Mullvad remains blocking, tailscaled not running.
+  PROTECTION_STATUS_TRANSITIONING = 3;
+  // Active in a weaker mode (B, or Mode C with direct underlay when supported).
+  // Mode D is not weaker; it keeps Tailscale's underlay inside Mullvad.
+  PROTECTION_STATUS_PROTECTED_WEAKER = 4;
+  // Stopped by the user; Mullvad's own lockdown setting governs traffic.
+  PROTECTION_STATUS_DISCONNECTED = 5;
+  // Harness mode: the service drives separately installed VPN and mesh apps.
+  // It reports what they say and makes NO protection guarantee.
+  PROTECTION_STATUS_UNMANAGED = 6;
+}
+
+enum BlockReason {
+  BLOCK_REASON_UNSPECIFIED = 0;
+  BLOCK_REASON_POLICY_APPLY_FAILED = 1;
+  BLOCK_REASON_POLICY_VERIFY_FAILED = 2;
+  BLOCK_REASON_HEALTH_CHECK_FAILED = 3;
+  BLOCK_REASON_MULLVAD_DAEMON_UNAVAILABLE = 4;
+  BLOCK_REASON_TAILSCALED_CRASH_LOOP = 5;
+  BLOCK_REASON_LOCKDOWN_CONFLICT = 6;
+  BLOCK_REASON_EXIT_NODE_UNAVAILABLE = 7;
+  // Another VPN on this machine (the installed Mullvad app) is connected or
+  // blocking; Burrow waits until it is disconnected with lockdown off.
+  BLOCK_REASON_EXTERNAL_VPN_ACTIVE = 8;
+  // The leased shared Mullvad device could not be taken before connecting
+  // (stale, revoked or corrupt share, or the daemon failed). Waits for the
+  // user; see the device_share_blocked notice for guidance.
+  BLOCK_REASON_DEVICE_SHARE_BLOCKED = 9;
+}
+
+enum TunnelProtocol {
+  TUNNEL_PROTOCOL_UNSPECIFIED = 0;
+  TUNNEL_PROTOCOL_WIREGUARD = 1;
+}
+
+enum Obfuscation {
+  OBFUSCATION_UNSPECIFIED = 0;
+  OBFUSCATION_AUTO = 1;
+  OBFUSCATION_OFF = 2;
+  OBFUSCATION_UDP2TCP = 3;
+  OBFUSCATION_SHADOWSOCKS = 4;
+  OBFUSCATION_QUIC = 5;
+}
+
+enum TunnelStateKind {
+  TUNNEL_STATE_KIND_UNSPECIFIED = 0;
+  TUNNEL_STATE_KIND_DISCONNECTED = 1;
+  TUNNEL_STATE_KIND_CONNECTING = 2;
+  TUNNEL_STATE_KIND_CONNECTED = 3;
+  TUNNEL_STATE_KIND_DISCONNECTING = 4;
+  TUNNEL_STATE_KIND_ERROR = 5;
+}
+
+enum TailnetBackendState {
+  TAILNET_BACKEND_STATE_UNSPECIFIED = 0;
+  TAILNET_BACKEND_STATE_STOPPED = 1;
+  TAILNET_BACKEND_STATE_NEEDS_LOGIN = 2;
+  TAILNET_BACKEND_STATE_NEEDS_MACHINE_AUTH = 3;
+  TAILNET_BACKEND_STATE_STARTING = 4;
+  TAILNET_BACKEND_STATE_RUNNING = 5;
+}
+
+enum SplitTunnelAction {
+  SPLIT_TUNNEL_ACTION_UNSPECIFIED = 0;
+  // Traffic matching the selector bypasses the Mullvad tunnel.
+  SPLIT_TUNNEL_ACTION_EXCLUDE = 1;
+  // Traffic matching the selector is forced through the tunnel; always wins
+  // over EXCLUDE.
+  SPLIT_TUNNEL_ACTION_INCLUDE = 2;
+}
+
+enum PathFlavor {
+  PATH_FLAVOR_UNSPECIFIED = 0;
+  PATH_FLAVOR_UNIX = 1;
+  PATH_FLAVOR_WINDOWS = 2;
+}
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_INFO = 1;
+  SEVERITY_WARNING = 2;
+  SEVERITY_ERROR = 3;
+}
+
+// Which egress a flow takes.
+enum Egress {
+  EGRESS_UNSPECIFIED = 0;
+  EGRESS_MULLVAD_TUNNEL = 1;
+  EGRESS_TAILNET = 2;
+  EGRESS_DIRECT = 3;
+  EGRESS_BLOCKED = 4;
+}
+
+enum ProfileSource {
+  PROFILE_SOURCE_UNSPECIFIED = 0;
+  // No profile matched (unknown/absent SSID): Mode A, strongest settings.
+  PROFILE_SOURCE_DEFAULT = 1;
+  PROFILE_SOURCE_NETWORK_PROFILE = 2;
+  PROFILE_SOURCE_MANUAL = 3;
+}
+
+// =============================================================================
+// Shared value types
+// =============================================================================
+
+message ProtocolSettings {
+  TunnelProtocol protocol = 1;
+  Obfuscation obfuscation = 2;
+  bool quantum_resistant = 3;
+  bool daita = 4;
+}
+
+message RelayLocation {
+  // ISO 3166-1 alpha-2, lower case (e.g. "se").
+  string country_code = 1;
+  // Optional city code (e.g. "got").
+  string city_code = 2;
+  // Optional specific relay hostname.
+  string hostname = 3;
+}
+
+// =============================================================================
+// State
+// =============================================================================
+
+message GetStateRequest {}
+message SubscribeStateRequest {}
+
+message State {
+  // Monotonic revision; clients drop out-of-order updates.
+  uint64 revision = 1;
+  google.protobuf.Timestamp updated_at = 2;
+  RoutingMode target_mode = 3;
+  OrchestratorPhase phase = 4;
+  ProtectionStatus protection = 5;
+  BlockReason block_reason = 6;
+  TunnelState tunnel = 7;
+  TailnetSummary tailnet = 8;
+  bool mesh_integration_enabled = 9;
+  ActiveProfile active_profile = 10;
+  bool lockdown_enabled = 11;
+  repeated Notice notices = 12;
+  // What the service runs on and which modes it can offer.
+  BackendInfo backend = 13;
+}
+
+enum BackendKind {
+  BACKEND_KIND_UNSPECIFIED = 0;
+  // Burrow's own VPN daemon and tailnet daemon.
+  BACKEND_KIND_OWNED = 1;
+  // Separately installed VPN and mesh apps (harness).
+  BACKEND_KIND_HARNESS = 2;
+}
+
+enum TailnetFlavor {
+  TAILNET_FLAVOR_UNSPECIFIED = 0;
+  TAILNET_FLAVOR_KERNEL = 1;
+  // Userspace networking: local proxies only.
+  TAILNET_FLAVOR_USERSPACE = 2;
+}
+
+enum ModeAvailabilityKind {
+  MODE_AVAILABILITY_KIND_UNSPECIFIED = 0;
+  MODE_AVAILABILITY_KIND_AVAILABLE = 1;
+  // Available; `detail` is a limitation clients MUST show.
+  MODE_AVAILABILITY_KIND_AVAILABLE_WITH_CAVEAT = 2;
+  // Not offered; `detail` is the reason.
+  MODE_AVAILABILITY_KIND_REFUSED = 3;
+}
+
+message ModeAvailabilityEntry {
+  RoutingMode mode = 1;
+  ModeAvailabilityKind availability = 2;
+  string detail = 3;
+}
+
+message BackendInfo {
+  BackendKind kind = 1;
+  // Empty when not known.
+  string vpn_version = 2;
+  string mesh_version = 3;
+  TailnetFlavor tailnet_flavor = 4;
+  repeated ModeAvailabilityEntry modes = 5;
+}
+
+message TunnelState {
+  TunnelStateKind kind = 1;
+  RelayLocation location = 2;
+  string relay_hostname = 3;
+  ProtocolSettings protocol = 4;
+  // Exit IPs as seen by the service (not the physical-interface address).
+  repeated string exit_ips = 5;
+}
+
+message TailnetSummary {
+  TailnetBackendState backend_state = 1;
+  bool tailscaled_running = 2;
+  string tailnet_name = 3;
+  string self_hostname = 4;
+  repeated string self_addresses = 5;
+  string exit_node_id = 6;
+  uint32 peers_online = 7;
+}
+
+message ActiveProfile {
+  ProfileSource source = 1;
+  string profile_id = 2;
+  string profile_name = 3;
+  // True when the active mode is weaker than Mode A; clients MUST surface it.
+  bool weaker_mode_active = 4;
+}
+
+message Notice {
+  Severity severity = 1;
+  string code = 2;
+  string message = 3;
+}
+
+// =============================================================================
+// Events
+// =============================================================================
+
+message SubscribeEventsRequest {}
+
+message Event {
+  uint64 sequence = 1;
+  google.protobuf.Timestamp at = 2;
+  oneof kind {
+    StateChanged state_changed = 10;
+    ProtectionBlocked protection_blocked = 11;
+    ProfileApplied profile_applied = 12;
+    SplitTunnelRuleSuspended split_tunnel_rule_suspended = 13;
+    Notice notice = 14;
+  }
+}
+
+message StateChanged { State state = 1; }
+
+message ProtectionBlocked {
+  BlockReason reason = 1;
+  string detail = 2;
+}
+
+message ProfileApplied {
+  ActiveProfile profile = 1;
+  RoutingMode mode = 2;
+}
+
+message SplitTunnelRuleSuspended {
+  string rule_id = 1;
+  // e.g. "binary_replaced", "path_missing".
+  string cause = 2;
+}
+
+// =============================================================================
+// Connection lifecycle
+// =============================================================================
+
+message StartConnectionRequest {
+  // Optional: mode to connect in. UNSPECIFIED = keep the current target mode
+  // (which itself defaults to Mode A).
+  RoutingMode mode = 1;
+  // Required to be true when `mode` is weaker than Mode A (currently B).
+  bool confirm_weaker = 2;
+}
+message StartConnectionResponse { State state = 1; }
+
+message StopConnectionRequest {}
+message StopConnectionResponse { State state = 1; }
+
+message ReconnectRequest {}
+message ReconnectResponse { State state = 1; }
+
+message SetRoutingModeRequest {
+  RoutingMode mode = 1;
+  // Required to be true when `mode` is weaker than Mode A (currently B).
+  bool confirm_weaker = 2;
+}
+message SetRoutingModeResponse { State state = 1; }
+
+// =============================================================================
+// Relays
+// =============================================================================
+
+message ListRelaysRequest {}
+
+message ListRelaysResponse { repeated RelayCountry countries = 1; }
+
+message RelayCountry {
+  string code = 1;
+  string name = 2;
+  repeated RelayCity cities = 3;
+}
+
+message RelayCity {
+  string code = 1;
+  string name = 2;
+  double latitude = 3;
+  double longitude = 4;
+  repeated Relay relays = 5;
+}
+
+message Relay {
+  string hostname = 1;
+  bool active = 2;
+  bool owned = 3;
+  string provider = 4;
+  bool daita = 5;
+  bool quic = 6;
+}
+
+message SetLocationRequest { RelayLocation location = 1; }
+message SetLocationResponse { State state = 1; }
+
+// =============================================================================
+// Mesh integration
+// =============================================================================
+
+message SetMeshIntegrationRequest { bool enabled = 1; }
+message SetMeshIntegrationResponse { State state = 1; }
+
+// =============================================================================
+// Tailnet
+// =============================================================================
+
+message GetTailnetStatusRequest {}
+
+message TailnetStatus {
+  TailnetSummary summary = 1;
+  string auth_url = 2;
+  bool magic_dns = 3;
+  bool shields_up = 4;
+  bool accept_routes = 5;
+  repeated string advertised_routes = 6;
+}
+
+message TailnetUpRequest {
+  // SENSITIVE: optional pre-auth key for headless login. Never logged.
+  string auth_key = 1;
+  string control_url = 2;
+  bool accept_routes = 3;
+  bool shields_up = 4;
+}
+message TailnetUpResponse {
+  TailnetStatus status = 1;
+  // Interactive login URL when the node needs login.
+  string auth_url = 2;
+}
+
+message TailnetDownRequest {}
+message TailnetDownResponse { TailnetStatus status = 1; }
+
+message ListTailnetPeersRequest {}
+message ListTailnetPeersResponse { repeated TailnetPeer peers = 1; }
+
+message TailnetPeer {
+  string id = 1;
+  string hostname = 2;
+  string dns_name = 3;
+  repeated string addresses = 4;
+  bool online = 5;
+  bool exit_node_option = 6;
+  bool is_exit_node = 7;
+  string os = 8;
+  google.protobuf.Timestamp last_seen = 9;
+  repeated string tags = 10;
+}
+
+message SetExitNodeRequest {
+  // Peer id; empty clears the exit node.
+  string peer_id = 1;
+  bool allow_lan_access = 2;
+}
+message SetExitNodeResponse { TailnetStatus status = 1; }
+
+// =============================================================================
+// Settings
+// =============================================================================
+
+message GetSettingsRequest {}
+
+message Settings {
+  RoutingMode default_mode = 1;
+  bool lockdown_enabled = 2;
+  bool auto_connect = 3;
+  bool mesh_integration_enabled = 4;
+  // Automatically apply matching network profiles on network change.
+  bool auto_apply_network_profiles = 5;
+  ProtocolSettings protocol = 6;
+  RelayLocation location = 7;
+  bool allow_lan = 8;
+  bool notifications_enabled = 9;
+  // Which tailscaled the mesh permits serve. Read by burrow-service at start;
+  // a change takes effect after a service restart (a notice says so).
+  MeshTarget mesh_target = 10;
+}
+
+// Mesh target (Windows owned backend, docs/design/side-by-side.md section 3).
+enum MeshTarget {
+  // Treated as BURROW.
+  MESH_TARGET_UNSPECIFIED = 0;
+  // Burrow's own tailscaled (burrow-tailnetd).
+  MESH_TARGET_BURROW = 1;
+  // The installed Tailscale app: Burrow starts no tailscaled, permits that
+  // app's adapter inside the tunnel and observes it read-only. Modes C and D
+  // are refused (they would change the app's prefs).
+  MESH_TARGET_INSTALLED = 2;
+}
+
+message UpdateSettingsRequest {
+  // Only fields whose names are listed in `update_mask` (proto field names,
+  // e.g. "lockdown_enabled") are changed. Unknown names are rejected.
+  Settings settings = 1;
+  repeated string update_mask = 2;
+  // Required to be true when the update weakens protection
+  // (lockdown_enabled -> false, default_mode -> B).
+  bool confirm_weaker = 3;
+}
+
+// =============================================================================
+// Network profiles
+// =============================================================================
+
+message NetworkProfile {
+  // Server-assigned, stable id. Ignored on create.
+  string id = 1;
+  string name = 2;
+  // Exact (case-sensitive) Wi-Fi SSID, 1-32 bytes UTF-8, no control chars.
+  // A convenience trigger only, never an identity or security boundary.
+  string ssid = 3;
+  RoutingMode mode = 4;
+  ProtocolSettings protocol = 5;
+  bool auto_apply = 6;
+  // INPUT ONLY (always false in responses, so a client cannot replay it):
+  // must be true on create when `mode` is weaker than Mode A (currently B),
+  // and on any update that changes `mode` to a different weaker mode.
+  bool confirmed_weaker = 7;
+  // OUTPUT ONLY: true when the stored mode is weaker than Mode A (and was
+  // therefore explicitly confirmed). Clients must surface it.
+  bool weaker_confirmed = 8;
+}
+
+message ListNetworkProfilesRequest {}
+message ListNetworkProfilesResponse { repeated NetworkProfile profiles = 1; }
+
+message CreateNetworkProfileRequest { NetworkProfile profile = 1; }
+message UpdateNetworkProfileRequest { NetworkProfile profile = 1; }
+message DeleteNetworkProfileRequest { string id = 1; }
+message DeleteNetworkProfileResponse {}
+
+// =============================================================================
+// Split tunnel
+// =============================================================================
+
+message CidrSelector {
+  // Canonical CIDR ("10.0.0.0/8", "2001:db8::/32"); host bits must be zero.
+  // A bare address is accepted as a host route.
+  string cidr = 1;
+}
+
+message ExecutableSelector {
+  // Absolute, normalized path. No wildcards, no `.`/`..`, no UNC/device paths.
+  string path = 1;
+  PathFlavor flavor = 2;
+}
+
+message SplitTunnelSelector {
+  // At least one of these must be set; both set = both must match (AND).
+  ExecutableSelector executable = 1;
+  CidrSelector cidr = 2;
+}
+
+message SplitTunnelRule {
+  // Canonical id derived from action + selector. Ignored on create.
+  string id = 1;
+  SplitTunnelAction action = 2;
+  SplitTunnelSelector selector = 3;
+  string label = 4;
+  // Output only: rule temporarily not enforced because its executable
+  // identity changed (fail-closed: traffic is tunneled).
+  bool suspended = 5;
+}
+
+message ListSplitTunnelRulesRequest {}
+message ListSplitTunnelRulesResponse { repeated SplitTunnelRule rules = 1; }
+
+message CreateSplitTunnelRuleRequest { SplitTunnelRule rule = 1; }
+message UpdateSplitTunnelRuleRequest {
+  string rule_id = 1;
+  SplitTunnelRule rule = 2;
+}
+message DeleteSplitTunnelRuleRequest { string rule_id = 1; }
+message DeleteSplitTunnelRuleResponse {}
+
+message ValidateSplitTunnelRulesRequest { repeated SplitTunnelRule rules = 1; }
+message ValidateSplitTunnelRulesResponse {
+  bool valid = 1;
+  repeated RuleFinding findings = 2;
+}
+
+message RuleFinding {
+  Severity severity = 1;
+  string code = 2;
+  repeated string rule_ids = 3;
+  string message = 4;
+}
+
+// =============================================================================
+// Inspection / leak check
+// =============================================================================
+
+message InspectPathRequest {
+  // Destination IP address (hostnames are not resolved by the service here).
+  string destination_ip = 1;
+  // Optional executable that originates the flow.
+  ExecutableSelector executable = 2;
+}
+
+message PathInspection {
+  Egress egress = 1;
+  RoutingMode mode = 2;
+  // Rule that decided the outcome, if any.
+  string matched_rule_id = 3;
+  // Human-readable explanation steps, in evaluation order.
+  repeated string explanation = 4;
+}
+
+message RunLeakCheckRequest {}
+
+message LeakCheckReport {
+  google.protobuf.Timestamp at = 1;
+  bool passed = 2;
+  repeated LeakCheckResult results = 3;
+}
+
+message LeakCheckResult {
+  string check = 1;
+  bool passed = 2;
+  string detail = 3;
+}
+
+// =============================================================================
+// Diagnostics
+// =============================================================================
+
+message ExportDiagnosticsRequest {
+  // Include IP addresses (otherwise masked).
+  bool include_ip_addresses = 1;
+  // Include Wi-Fi SSIDs (otherwise masked).
+  bool include_ssids = 2;
+  // Include tailnet hostnames / peer names (otherwise masked).
+  bool include_hostnames = 3;
+}
+
+message DiagnosticsBundle {
+  // UTF-8 text report. Secrets (account numbers, keys, auth keys, tokens) are
+  // always redacted regardless of the request flags.
+  bytes content = 1;
+  // Categories of network/account metadata present in `content`, shown to
+  // the user before export.
+  repeated string disclosed_categories = 2;
+  uint32 redactions = 3;
+}
+
+// =============================================================================
+// Account / device
+// =============================================================================
+
+enum AccountDeviceState {
+  ACCOUNT_DEVICE_STATE_UNSPECIFIED = 0;
+  ACCOUNT_DEVICE_STATE_LOGGED_IN = 1;
+  ACCOUNT_DEVICE_STATE_LOGGED_OUT = 2;
+  ACCOUNT_DEVICE_STATE_REVOKED = 3;
+}
+
+message LoginAccountRequest {
+  // SENSITIVE: Mullvad account number. Never logged or echoed.
+  string account_number = 1;
+}
+
+message LogoutAccountRequest {}
+
+message LogoutAccountResponse {}
+
+message GetAccountStatusRequest {}
+
+message AccountStatus {
+  AccountDeviceState state = 1;
+  // Empty when logged out. Never includes the account number.
+  string device_name = 2;
+  // Empty when logged out or when caller is not an operator.
+  string device_id = 3;
+  // Account expiry when available (operators only).
+  google.protobuf.Timestamp expiry = 4;
+}
+
+// =============================================================================
+// Device share (dual-boot)
+// =============================================================================
+
+enum DeviceShareState {
+  DEVICE_SHARE_STATE_UNSPECIFIED = 0;
+  DEVICE_SHARE_STATE_NOT_SHARED = 1;
+  DEVICE_SHARE_STATE_HEALTHY = 2;
+  DEVICE_SHARE_STATE_NO_VAULT = 3;
+  DEVICE_SHARE_STATE_VAULT_UNAVAILABLE = 4;
+  DEVICE_SHARE_STATE_STALE = 5;
+  DEVICE_SHARE_STATE_WRONG_MACHINE = 6;
+  DEVICE_SHARE_STATE_REVOKED = 7;
+  DEVICE_SHARE_STATE_CORRUPT = 8;
+}
+
+message DeviceShareVaultLocator {
+  string gpt_partuuid = 1;
+  string rel_path = 2;
+}
+
+message GetDeviceShareStatusRequest {}
+
+message DeviceShareStatus {
+  DeviceShareState state = 1;
+  // Empty when not shared.
+  string device_name = 2;
+  // Empty when not shared or when caller is not an operator.
+  string device_id = 3;
+  uint64 key_generation = 4;
+  // Human-readable names of bound hardware factors (never values).
+  repeated string bound_factors = 5;
+  // Non-empty when state is blocked or degraded.
+  string guidance = 6;
+  // The device is held as a lease (taken over before every connect).
+  bool lease = 7;
+  // Lease takeovers while connected in the last 24 h.
+  uint32 recent_takeovers = 8;
+}
+
+message ExportDeviceShareRequest {
+  reserved 1; // Removed caller-supplied passphrase; the service generates it.
+  DeviceShareVaultLocator vault = 2;
+  // Bundle lifetime in seconds (capped at 24 h; 0 = 24 h).
+  uint64 ttl_seconds = 3;
+}
+
+message ExportDeviceShareResponse {
+  bytes bundle = 1;
+  // SENSITIVE: one-time generated passphrase. Never logged.
+  string passphrase = 2;
+}
+
+message ImportDeviceShareRequest {
+  bytes bundle = 1;
+  // SENSITIVE: passphrase. Never logged.
+  string passphrase = 2;
+  // SENSITIVE: account number (optional if daemon already has one). Never logged.
+  string account_number = 3;
+  bool dry_run = 4;
+  bool confirm_remove_current_device = 5;
+}
+
+message TakeoverDeviceShareRequest {
+  string expected_device_id = 1;
+}
+
+message LeaveDeviceShareRequest {
+  bool remove_device_from_account = 1;
+  string expected_device_id = 2;
+}
+
+message LeaveDeviceShareResponse {}
+
+message AdoptDeviceRequest {
+  // SENSITIVE: account number. Never logged or stored by the service. Empty
+  // when from_installed_app is set.
+  string account_number = 1;
+  // Existing device of the account to adopt. Required unless
+  // from_installed_app is set.
+  string device_id = 2;
+  bool confirm_remove_current_device = 3;
+  // Windows only: read the account and device from the installed Mullvad
+  // app (read-only).
+  bool from_installed_app = 4;
+}

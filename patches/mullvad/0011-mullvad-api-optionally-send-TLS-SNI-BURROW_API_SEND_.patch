@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sun, 29 Nov 2026 18:48:32 +1100
+Subject: [PATCH 11/16] mullvad-api: optionally send TLS SNI
+ (BURROW_API_SEND_SNI) to pass SNI-gated TLS inspection
+
+---
+ mullvad-api/src/tls_stream.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/mullvad-api/src/tls_stream.rs b/mullvad-api/src/tls_stream.rs
+index a6e6617afa..d5f9a0a447 100644
+--- a/mullvad-api/src/tls_stream.rs
++++ b/mullvad-api/src/tls_stream.rs
+@@ -31,7 +31,11 @@ static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+                 .with_root_certificates(read_cert_store().expect("Failed to parse pem file"))
+                 .with_no_client_auth();
+         // This assumes that the server hello/certificates will include certificate for the domain.
+-        config.enable_sni = false;
++        // Burrow: upstream disables SNI to resist SNI-based censorship.
++        // On networks that MITM TLS only when SNI is absent (e.g. a Sophos
++        // home firewall), sending SNI lets the pinned-cert check see the real
++        // server. Opt-in; cert pinning is unchanged either way.
++        config.enable_sni = std::env::var_os("BURROW_API_SEND_SNI").is_some();
+         config
+     };
+     Arc::new(config)

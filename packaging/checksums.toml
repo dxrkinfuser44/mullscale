@@ -1,0 +1,69 @@
+# Pinned SHA-256 checksums for bundled third-party binaries.
+# Packaging builds MUST run scripts/ci/verify-checksums.{sh,ps1} and fail closed
+# on any missing file, unpinned digest, or SHA-256 mismatch.
+
+schema_version = 1
+
+[upstream.tailscaled]
+version = "1.82.0"
+source = "https://pkgs.tailscale.com/stable/"
+license = "BSD-3-Clause"
+
+[upstream.mullvad_daemon]
+# Must equal tag= in docs/upstream/PINNED_REV (verify-checksums enforces it).
+version = "2026.6"
+submodule = "third_party/mullvadvpn-app"
+patch_dir = "patches/mullvad"
+license = "GPL-3.0-only"
+
+[[artifacts]]
+name = "tailscaled"
+target = "x86_64-unknown-linux-gnu"
+filename = "tailscaled"
+# Extracted from the official 1.82.0 tarball; archive SHA-256:
+# c4ad89554f2289c6aefedc261148c5c08c6db78354ae7b3726608b8c8910cc2b
+sha256 = "1e18d4a77f00637519288c271f88fa97407d86c2aa050dfe03f0b167942a4dc6"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "x86_64-unknown-linux-gnu"
+filename = "burrow-mullvad-daemon"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "tailscaled"
+target = "aarch64-unknown-linux-gnu"
+filename = "tailscaled"
+# Extracted from the official 1.82.0 tarball; archive SHA-256:
+# 617ed1594b608427fc0c98756d10a19df21387177905062e6fa3d6e9a8d9d09b
+sha256 = "1e24a5b9959c73c5f6cf57504fb20427e8f8cb0e201547f1651d95fcfbfc134f"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "aarch64-unknown-linux-gnu"
+filename = "burrow-mullvad-daemon"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"
+
+[[artifacts]]
+name = "tailscaled"
+target = "x86_64-pc-windows-msvc"
+filename = "tailscaled.exe"
+# Windows pins its own version (the [upstream.tailscaled] version above is the
+# Linux one): burrow-service's SUPPORTED_TAILSCALE_VERSIONS
+# (crates/burrow-service/src/detect.rs) and docs/design/side-by-side.md 2.2.
+# Fetched by scripts/ci/fetch-tailscaled.ps1, which checks both digests and
+# fails while either is not 64 lowercase hex characters (a placeholder such
+# as UNPINNED_REPLACE_WITH_VERIFIED_SHA256 fails).
+version = "1.104.5"
+source_file = "tailscale-setup-1.104.5-amd64.msi"
+# Official MSI (Authenticode signature checked Valid when pinned, 2026-11-30):
+msi_sha256 = "3c41318c83c5d95d0b017b1baa08ba7c99fd5334166122bbb1931e55af99839c"
+# tailscaled.exe extracted from that MSI with `msiexec /a` (administrative
+# image, nothing installed):
+sha256 = "618d0fe8b18088b8886e0467bb10a1dbdb733c8c1951d881b2d60d0ad3a9eecd"
+
+[[artifacts]]
+name = "mullvad-daemon"
+target = "x86_64-pc-windows-msvc"
+filename = "burrow-mullvad-daemon.exe"
+sha256 = "UNPINNED_REPLACE_WITH_VERIFIED_SHA256"

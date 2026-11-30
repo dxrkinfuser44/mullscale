@@ -1,0 +1,7 @@
+*.rs text eol=lf
+*.toml text eol=lf
+*.proto text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+*.patch text eol=lf

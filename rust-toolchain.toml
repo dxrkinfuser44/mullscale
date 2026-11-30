@@ -1,0 +1,6 @@
+[toolchain]
+# An exact release, never a floating channel. CI installs whatever is named
+# here, so this file is the single source of truth.
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

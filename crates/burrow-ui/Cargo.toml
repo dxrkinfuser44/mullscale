@@ -1,0 +1,31 @@
+[package]
+name = "burrow-ui"
+description = "Unprivileged Burrow desktop UI (GPUI) and tray client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+burrow-core.workspace = true
+burrow-proto.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tray-icon = { workspace = true, features = ["ksni"] }
+
+[lints]
+workspace = true

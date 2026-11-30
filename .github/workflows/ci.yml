@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # System libraries the desktop UI links against.
+  LINUX_BUILD_DEPS: >-
+    pkg-config libdbus-1-dev libfontconfig-dev libfreetype-dev libwayland-dev
+    libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+jobs:
+  fmt:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned upstream paths (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          pin="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          rustc --version | grep -F "rustc $pin "
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Only the daemon proto and WFP GUID source are needed, patched; a full
+      # submodule checkout fails on Windows (paths longer than MAX_PATH).
+      - name: Fetch pinned upstream paths (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  msrv:
+    # burrow-ui is left out: some of its locked dependencies declare a newer
+    # rust-version than the workspace does.
+    name: Minimum supported Rust (non-UI crates)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.88.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Only the daemon proto and WFP GUID source are needed, patched; a full
+      # submodule checkout fails on Windows (paths longer than MAX_PATH).
+      - name: Fetch pinned upstream paths (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Install the minimum toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Check
+        run: >-
+          cargo check --locked -p burrow-proto -p burrow-core -p burrow-service
+          -p burrow-cli -p burrow-winsys
+
+  windows:
+    name: Windows (fmt, clippy, test, PowerShell parse)
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Only the daemon proto and WFP GUID source are needed, patched; a full
+      # submodule checkout fails on Windows (paths longer than MAX_PATH).
+      - name: Fetch pinned upstream paths (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Parse PowerShell test scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          $files = Get-ChildItem -Path tests/windows -Recurse -Filter *.ps1 -File -ErrorAction SilentlyContinue
+          foreach ($f in $files) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) {
+              Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $failed = $true
+            }
+          }
+          Write-Host "Parsed $(@($files).Count) script(s)."
+          if ($failed) { exit 1 }
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  macos:
+    # Exploratory: macOS is not a supported target yet (docs/design/macos.md).
+    # Reports which crates build there; does not gate merges.
+    name: macOS (exploratory cargo check)
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Only the daemon proto and WFP GUID source are needed, patched; a full
+      # submodule checkout fails on Windows (paths longer than MAX_PATH).
+      - name: Fetch pinned upstream paths (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Check each crate
+        shell: bash
+        run: |
+          status=0
+          for c in burrow-core burrow-proto burrow-cli burrow-service burrow-ui; do
+            if cargo check --locked -p "$c" --all-targets; then
+              echo "::notice::$c builds on macOS"
+            else
+              echo "::warning::$c does not build on macOS"
+              status=1
+            fi
+          done
+          exit $status

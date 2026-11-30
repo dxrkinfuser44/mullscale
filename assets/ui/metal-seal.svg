@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="seal-grad" x1="10%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="28%" stop-color="#B0B6C0"/>
+      <stop offset="48%" stop-color="#535963"/>
+      <stop offset="68%" stop-color="#F2F4F7"/>
+      <stop offset="88%" stop-color="#6E747E"/>
+      <stop offset="100%" stop-color="#D1D5DC"/>
+    </linearGradient>
+    <linearGradient id="seal-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#5B616C"/>
+      <stop offset="100%" stop-color="#E5E7EB"/>
+    </linearGradient>
+  </defs>
+  <path d="M128 22
+           C142 22 148 34 162 31 C176 28 186 42 197 46 C208 50 209 66 218 76 C227 86 221 101 226 114
+           C231 127 221 141 222 154 C223 167 209 177 205 189 C201 201 185 203 175 212 C165 221 150 216 137 222
+           C124 228 110 218 97 220 C84 222 73 209 61 205 C49 201 46 185 37 175 C28 165 34 150 29 137
+           C24 124 34 110 33 97 C32 84 46 74 50 62 C54 50 70 48 80 39 C90 30 105 35 118 29 C122 25 125 22 128 22 Z"
+        fill="url(#seal-grad)" stroke="url(#seal-rim)" stroke-width="3.5" stroke-linejoin="round"/>
+</svg>

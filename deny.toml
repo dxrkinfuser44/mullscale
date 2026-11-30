@@ -1,0 +1,84 @@
+# cargo-deny configuration for the Burrow workspace.
+# Run with: cargo deny check
+# The legacy Tauri prototype (src-tauri/) is excluded from the workspace and is
+# therefore not covered here.
+
+[graph]
+all-features = true
+exclude-dev = false
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+# Every ignore must carry a justification and a tracking issue.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Licenses compatible with distributing the combined work under GPL-3.0-only.
+allow = [
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+# NCSA (University of Illinois/NCSA, OSI-approved, permissive and
+# GPL-compatible) for libfuzzer-sys only: pulled in by GPUI through
+# image -> ravif -> rav1e; scoped to that crate rather than allowed globally.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
+# Workspace crates are unpublished; still require a license field.
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # Use rustls/ring-or-aws-lc via pure-Rust TLS stacks; never link OpenSSL.
+    { crate = "openssl", reason = "Burrow must not link OpenSSL; use rustls" },
+    { crate = "openssl-sys", reason = "Burrow must not link OpenSSL; use rustls" },
+    { crate = "native-tls", reason = "pulls in OpenSSL/SChannel; use rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# A git dependency must name an exact revision, never a branch or tag.
+required-git-spec = "rev"
+# Pinned git sources (e.g. GPUI at an exact Zed revision) must be added here
+# explicitly, spelled as in Cargo.lock. No organisation-wide allowance.
+allow-git = [
+    "https://github.com/zed-industries/zed",
+    "https://github.com/zed-industries/xim-rs.git",
+    "https://github.com/zed-industries/async-tar",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/reqwest.git",
+    "https://github.com/zed-industries/scap",
+]

@@ -1,0 +1,17 @@
+# Installs a blocking firewall before any network interface is configured.
+# The daemon replaces it with its own policy once it runs.
+[Unit]
+Description=Burrow early boot network blocker
+Documentation=https://github.com/mullscale/mullscale
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target burrow-vpnd.service
+# The daemon reads its settings and writes a log.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/burrow/burrow-mullvad-daemon -v --initialize-early-boot-firewall
+
+[Install]
+WantedBy=burrow-vpnd.service

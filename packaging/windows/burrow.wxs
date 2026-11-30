@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Burrow"
+           Manufacturer="Burrow Contributors"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7B9E2A61-3C4F-4E2A-9B0D-1C2D3E4F5A6B"
+           Scope="perMachine"
+           Language="1033">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="BurrowAppIcon.ico" SourceFile="$(var.RepoRoot)\icons\tray-icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BurrowAppIcon.ico" />
+
+    <!--
+      Side-by-side layout (docs/design/side-by-side.md, docs/release/packaging-notes.md).
+      Everything Burrow installs lives under Program Files\Burrow and
+      ProgramData\Burrow. Nothing here names, stops, changes or removes the
+      MullvadVPN or Tailscale services, their folders, the mullvad-split-tunnel
+      driver, or any shared driver or adapter. This package never runs
+      `mullvad-setup driver remove ...`: it would delete drivers and adapters
+      the installed apps also use.
+    -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Burrow">
+        <!-- The patched daemon's resource dir is its own folder (patch 0012
+             compares driver paths against Program Files\Burrow\resources). -->
+        <Directory Id="RESOURCES_DIR" Name="resources" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="BURROW_DATA_DIR" Name="Burrow" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="BurrowMenuFolder" Name="Burrow" />
+    </StandardDirectory>
+
+    <!-- Device-share / lease record in BurrowVpnd's settings dir (patch 0001:
+         %ProgramData%\Burrow VPN Daemon; patches 0009/0013: device-share.json).
+         When present, the device is shared with another install, so uninstall
+         must not remove it. -->
+    <Property Id="BURROW_SHARE_RECORD">
+      <DirectorySearch Id="BurrowVpndSettingsDir" Path="[CommonAppDataFolder]Burrow VPN Daemon" Depth="0">
+        <FileSearch Id="BurrowDeviceShareFile" Name="device-share.json" />
+      </DirectorySearch>
+    </Property>
+
+    <ComponentGroup Id="BurrowCoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="BurrowServiceExe" Guid="9D3F2A10-6B8C-4D7E-8F9A-0B1C2D3E4F5A">
+        <File Id="burrow_service.exe"
+              Source="$(var.CargoTargetDir)\burrow-service.exe"
+              KeyPath="yes" />
+        <ServiceInstall Id="BurrowServiceInstall"
+                        Type="ownProcess"
+                        Name="burrow-service"
+                        Arguments="service-run --backend owned"
+                        DisplayName="Burrow Service"
+                        Description="Coordinates the Burrow VPN daemon and the tailnet daemon; fail-closed."
+                        Start="demand"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Vital="yes" />
+        <!-- Not started by the installer: nothing has run on a machine yet
+             (side-by-side.md section 5). Stopped before files are removed, so
+             it lets go of BurrowVpnd and kills its tailscaled child. -->
+        <ServiceControl Id="BurrowServiceControl"
+                        Name="burrow-service"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <!-- burrow-service's default tailscaled is tailscaled.exe next to its own
+           exe. It runs only as burrow-service's child process, never as an SCM
+           service (under SCM tailscaled.exe always runs as "Tailscale"). -->
+      <Component Id="TailscaledExe" Guid="6D7E8F9A-0B1C-4234-D5E6-F7A8B9C0D1E2">
+        <File Id="tailscaled.exe"
+              Source="$(var.BundleDir)\tailscaled.exe"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="BurrowCliExe" Guid="3A4B5C6D-7E8F-4901-A2B3-C4D5E6F7A8B9">
+        <File Id="burrow.exe"
+              Source="$(var.CargoTargetDir)\burrow.exe"
+              KeyPath="yes" />
+        <Environment Id="BurrowPathEnv"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+
+      <Component Id="BurrowUiExe" Guid="4B5C6D7E-8F9A-4012-B3C4-D5E6F7A8B9C0">
+        <File Id="burrow_ui.exe"
+              Source="$(var.CargoTargetDir)\burrow-ui.exe"
+              KeyPath="yes" />
+        <Shortcut Id="BurrowStartMenuShortcut"
+                  Directory="BurrowMenuFolder"
+                  Name="Burrow"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="BurrowAppIcon.ico"
+                  Advertise="yes" />
+      </Component>
+
+      <Component Id="BurrowLicenseFile" Guid="5C6D7E8F-9A0B-4123-C4D5-E6F7A8B9C0D1">
+        <File Id="LICENSE.txt"
+              Source="$(var.RepoRoot)\LICENSE"
+              Name="LICENSE.txt"
+              KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BurrowVpndComponents" Directory="RESOURCES_DIR">
+      <Component Id="BurrowVpndExe" Guid="7E8F9A0B-1C2D-4345-E6F7-A8B9C0D1E2F3">
+        <File Id="burrow_mullvad_daemon.exe"
+              Source="$(var.BundleDir)\burrow-mullvad-daemon.exe"
+              KeyPath="yes" />
+        <!-- The name the patched daemon uses for itself (patches/mullvad/0001),
+             never "MullvadVPN". Started on demand by burrow-service. -->
+        <ServiceInstall Id="BurrowVpndInstall"
+                        Type="ownProcess"
+                        Name="BurrowVpnd"
+                        Arguments="--run-as-service"
+                        DisplayName="Burrow VPN Daemon"
+                        Description="Patched VPN daemon controlled by burrow-service; separate from any other VPN installation."
+                        Start="demand"
+                        Account="LocalSystem"
+                        ErrorControl="normal" />
+        <ServiceControl Id="BurrowVpndControl"
+                        Name="BurrowVpnd"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <!-- The fork's mullvad-setup. This package only ever runs its
+           `reset-firewall` (Burrow's own WFP GUIDs after 0012) and
+           `remove-device`. -->
+      <Component Id="BurrowVpndSetupExe" Guid="1A2B3C4D-5E6F-4708-9A1B-2C3D4E5F6A7B">
+        <File Id="burrow_mullvad_setup.exe"
+              Source="$(var.BundleDir)\burrow-mullvad-setup.exe"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="BurrowVpndWinfw" Guid="2B3C4D5E-6F7A-4819-AB2C-3D4E5F6A7B8C">
+        <File Id="winfw.dll" Source="$(var.BundleDir)\winfw.dll" KeyPath="yes" />
+      </Component>
+      <!-- wireguard-nt is built for several apps at once (separate pools);
+           Burrow's adapter is named "Burrow" (0012). The split-tunnel driver is
+           not shipped. -->
+      <Component Id="BurrowVpndWireguardNt" Guid="3C4D5E6F-7A8B-492A-BC3D-4E5F6A7B8C9D">
+        <File Id="wireguard.dll" Source="$(var.BundleDir)\wireguard.dll" KeyPath="yes" />
+      </Component>
+      <!-- Loaded by the daemon's userspace tun (adapter "Burrow", 0012). -->
+      <Component Id="BurrowVpndWintun" Guid="5E6F7A8B-9C0D-4B1E-9F2A-3B4C5D6E7F80">
+        <File Id="wintun.dll" Source="$(var.BundleDir)\wintun.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- %ProgramData%\Burrow: SYSTEM and Administrators only; inheritance from
+         ProgramData (Users: read/create) is cut. Left in place on uninstall
+         while it holds state (MSI removes only an empty folder). -->
+    <Component Id="BurrowDataDir" Directory="BURROW_DATA_DIR" Guid="4D5E6F7A-8B9C-4A3B-8D4E-5F6A7B8C9DAE">
+      <CreateFolder>
+        <PermissionEx Id="BurrowDataDirAcl" Sddl="O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+      </CreateFolder>
+    </Component>
+
+    <!-- Full uninstall only (not a major upgrade), after StopServices and
+         before the files are removed:
+         1. reset-firewall: removes only the fork's WFP objects (0012 GUIDs), so
+            no Burrow block filter outlives the package. The installed VPN
+            app's filters are not touched.
+         2. remove-device: only when there is no share record; a shared or
+            leased device belongs to another install too and must survive. -->
+    <CustomAction Id="BurrowResetFirewall"
+                  FileRef="burrow_mullvad_setup.exe"
+                  ExeCommand="reset-firewall"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+    <CustomAction Id="BurrowRemoveDevice"
+                  FileRef="burrow_mullvad_setup.exe"
+                  ExeCommand="remove-device"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="BurrowResetFirewall" After="StopServices"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="BurrowRemoveDevice" After="BurrowResetFirewall"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT BURROW_SHARE_RECORD" />
+    </InstallExecuteSequence>
+
+    <Component Id="BurrowMenuFolderCleanup" Directory="BurrowMenuFolder" Guid="8F9A0B1C-2D3E-4456-F7A8-B9C0D1E2F3A4">
+      <RemoveFolder Id="RemoveBurrowMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Burrow"
+                     Name="installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Burrow" Level="1">
+      <ComponentGroupRef Id="BurrowCoreComponents" />
+      <ComponentGroupRef Id="BurrowVpndComponents" />
+      <ComponentRef Id="BurrowDataDir" />
+      <ComponentRef Id="BurrowMenuFolderCleanup" />
+    </Feature>
+  </Package>
+</Wix>

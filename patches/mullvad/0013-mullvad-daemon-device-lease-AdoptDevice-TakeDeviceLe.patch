@@ -1,0 +1,1278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:25:49 +1100
+Subject: [PATCH 13/16] mullvad-daemon: device lease (AdoptDevice /
+ TakeDeviceLease)
+
+Implements the Burrow device lease (dual-boot-device.md section 9):
+several installs on one machine share one Mullvad device id, each with
+its own key, and take the device by replacing its pubkey.
+
+- mullvad-types: device_lease record format (version, mode "lease",
+  device_id, created, takeover log, state) and pure tripwire logic
+  (more than 2 takeovers while connected in 24 h => stale).
+- device-share.json is written atomically (temp + rename) with the
+  device.json file options; corrupt or unknown records fail closed.
+- AdoptDevice: GET the device, PUT a fresh key on the same id, write the
+  lease record, then log in on it. Never creates a device. Replacing a
+  different current device requires confirm_remove_current_device.
+- TakeDeviceLease: GET device; not found => REVOKED; same key => no-op;
+  else rotate on the same id.
+- TakeoverDeviceShare clears STALE for the expected id; LeaveDeviceShare
+  leaves locally, deleting the device only on request;
+  GetDeviceShareStatus reports lease state.
+- Validation mismatch in lease mode counts takeovers while connected and
+  blocks as stale instead of rotating once the tripwire fires. Stale,
+  revoked or unusable records block tunnel parameters.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-daemon/src/device/mod.rs              | 484 +++++++++++++++++-
+ mullvad-daemon/src/lib.rs                     | 123 +++++
+ mullvad-daemon/src/management_interface.rs    | 117 ++++-
+ mullvad-daemon/src/tunnel.rs                  |   4 +
+ .../proto/management_interface.proto          |  19 +
+ mullvad-types/Cargo.toml                      |   1 +
+ mullvad-types/src/device_lease.rs             | 242 +++++++++
+ mullvad-types/src/lib.rs                      |   1 +
+ 8 files changed, 967 insertions(+), 24 deletions(-)
+ create mode 100644 mullvad-types/src/device_lease.rs
+
+diff --git a/mullvad-daemon/src/device/mod.rs b/mullvad-daemon/src/device/mod.rs
+index 88420659bc..18e6109c24 100644
+--- a/mullvad-daemon/src/device/mod.rs
++++ b/mullvad-daemon/src/device/mod.rs
+@@ -14,6 +14,7 @@ use mullvad_types::{
+     device::{
+         AccountAndDevice, Device, DeviceEvent, DeviceEventCause, DeviceId, DeviceName, DeviceState,
+     },
++    device_lease::{LeaseRecord, LeaseState},
+     wireguard::{self, RotationInterval, WireguardData},
+ };
+ 
+@@ -53,6 +54,93 @@ pub fn share_record_present(settings_dir: &Path) -> bool {
+     }
+ }
+ 
++/// Contents of the device-share record, as far as this daemon understands it.
++#[derive(Debug, Clone)]
++pub enum ShareRecord {
++    /// No record: normal upstream behaviour.
++    Absent,
++    /// A valid lease record.
++    Lease(LeaseRecord),
++    /// A record exists but cannot be read or understood. Fail closed: all share guards stay
++    /// active and the tunnel is blocked.
++    Unusable,
++}
++
++/// Read and validate the device-share record. Never returns secrets.
++pub fn read_share_record(settings_dir: &Path) -> ShareRecord {
++    let path = settings_dir.join(SHARE_CACHE_FILENAME);
++    match std::fs::read(&path) {
++        Ok(data) => match LeaseRecord::parse(&data) {
++            Ok(record) => ShareRecord::Lease(record),
++            Err(error) => {
++                log::error!(
++                    "{}",
++                    error.display_chain_with_msg("Device share record is unusable")
++                );
++                ShareRecord::Unusable
++            }
++        },
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ShareRecord::Absent,
++        Err(error) => {
++            log::error!(
++                "{}",
++                error.display_chain_with_msg("Failed to read device share record")
++            );
++            ShareRecord::Unusable
++        }
++    }
++}
++
++/// Atomically replace the device-share record (write a temporary file, then rename).
++fn write_lease_record(settings_dir: &Path, record: &LeaseRecord) -> Result<(), Error> {
++    use std::io::Write;
++    let path = settings_dir.join(SHARE_CACHE_FILENAME);
++    let tmp = settings_dir.join(format!("{SHARE_CACHE_FILENAME}.tmp"));
++    let result = (|| {
++        let mut file = DeviceCacher::file_options()
++            .write(true)
++            .create(true)
++            .truncate(true)
++            .open(&tmp)?;
++        file.write_all(&record.to_json())?;
++        file.sync_all()?;
++        drop(file);
++        std::fs::rename(&tmp, &path)
++    })();
++    if result.is_err() {
++        let _ = std::fs::remove_file(&tmp);
++    }
++    result.map_err(|e| Error::DeviceIoError(Arc::new(e)))
++}
++
++fn remove_share_record(settings_dir: &Path) -> Result<(), Error> {
++    match std::fs::remove_file(settings_dir.join(SHARE_CACHE_FILENAME)) {
++        Ok(()) => Ok(()),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(Error::DeviceIoError(Arc::new(e))),
++    }
++}
++
++/// State of the device share, for status reporting.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ShareState {
++    NotShared,
++    Healthy,
++    Stale,
++    Revoked,
++    Corrupt,
++}
++
++/// Device share status. Contains no secrets.
++#[derive(Debug, Clone)]
++pub struct DeviceShareInfo {
++    pub state: ShareState,
++    pub mode: String,
++    pub device_id: String,
++    pub device_name: String,
++    pub recent_takeovers: u32,
++}
++
+ /// How long to keep the known status for [AccountManagerHandle::validate_device].
+ const VALIDITY_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+@@ -93,6 +181,16 @@ pub enum Error {
+     DeviceShareActive,
+     #[error("Automatic key rotation is disabled for a shared device")]
+     DeviceShareRotationDisabled,
++    #[error("Logged in on a different device; confirmation to remove it is required")]
++    DeviceLeaseConfirmRequired,
++    #[error("No device lease record exists")]
++    NoDeviceLease,
++    #[error("The device share record is unreadable or of an unsupported kind")]
++    DeviceShareUnusable,
++    #[error("The local device does not match the device lease")]
++    DeviceLeaseMismatch,
++    #[error("The device lease is blocked (stale or revoked)")]
++    DeviceLeaseBlocked,
+ }
+ 
+ macro_rules! impl_into_arc_err {
+@@ -330,11 +428,19 @@ enum AccountManagerCommand {
+     #[cfg(target_os = "android")]
+     Delete(ResponseTx<()>),
+     Shutdown(oneshot::Sender<()>),
++    AdoptLease(PrivateAccountAndDevice, bool, ResponseTx<()>),
++    LeaseRotated(DeviceId, WireguardData, ResponseTx<()>),
++    LeaseRevoked(DeviceId, ResponseTx<()>),
++    ClearLeaseStale(DeviceId, ResponseTx<()>),
++    LeaveLease(DeviceId, bool, ResponseTx<()>),
+ }
+ 
+ #[derive(Clone)]
+ pub(crate) struct AccountManagerHandle {
+     cmd_tx: mpsc::UnboundedSender<AccountManagerCommand>,
++    settings_dir: std::path::PathBuf,
++    /// Set while the tunnel is connecting or connected (lease tripwire input).
++    tunnel_active: Arc<AtomicBool>,
+     pub account_service: AccountService,
+     pub device_service: DeviceService,
+ }
+@@ -403,6 +509,159 @@ impl AccountManagerHandle {
+         self.send_command(AccountManagerCommand::Delete).await
+     }
+ 
++    /// Burrow device lease: take over an existing device of the account with a fresh key.
++    /// Never creates a device.
++    pub async fn adopt_device(
++        &self,
++        account_number: AccountNumber,
++        device_id: DeviceId,
++        confirm_remove_current_device: bool,
++    ) -> Result<(), Error> {
++        if share_record_present(&self.settings_dir) {
++            return Err(Error::DeviceShareActive);
++        }
++        let current = self.data().await?;
++        if let Some(current) = current.device()
++            && current.device.id != device_id
++            && !confirm_remove_current_device
++        {
++            return Err(Error::DeviceLeaseConfirmRequired);
++        }
++        let mut device = self
++            .device_service
++            .get(account_number.clone(), device_id.clone())
++            .await?;
++        let wg_data = self
++            .device_service
++            .rotate_key(account_number.clone(), device_id)
++            .await?;
++        device.pubkey = wg_data.private_key.public_key();
++        let data = PrivateAccountAndDevice {
++            account_number,
++            device: PrivateDevice::try_from_device(device, wg_data)?,
++        };
++        self.send_command(|tx| {
++            AccountManagerCommand::AdoptLease(data, confirm_remove_current_device, tx)
++        })
++        .await
++    }
++
++    /// Burrow device lease: make sure the server has this install's key on the leased device.
++    /// Returns whether the key was replaced.
++    pub async fn take_device_lease(&self) -> Result<bool, Error> {
++        let record = match read_share_record(&self.settings_dir) {
++            ShareRecord::Absent => return Err(Error::NoDeviceLease),
++            ShareRecord::Unusable => return Err(Error::DeviceShareUnusable),
++            ShareRecord::Lease(record) => record,
++        };
++        if record.state != LeaseState::Active {
++            return Ok(false);
++        }
++        let config = self
++            .data()
++            .await?
++            .into_device()
++            .ok_or(Error::DeviceLeaseMismatch)?;
++        if config.device.id != record.device_id {
++            return Err(Error::DeviceLeaseMismatch);
++        }
++        let server = match self
++            .device_service
++            .get(config.account_number.clone(), config.device.id.clone())
++            .await
++        {
++            Ok(device) => device,
++            Err(Error::InvalidDevice) => {
++                log::warn!("Leased device no longer exists on the account");
++                self.send_command(|tx| AccountManagerCommand::LeaseRevoked(record.device_id, tx))
++                    .await?;
++                return Ok(false);
++            }
++            Err(error) => return Err(error),
++        };
++        if server.pubkey == config.device.wg_data.private_key.public_key() {
++            return Ok(false);
++        }
++        log::info!("Taking over the leased device with a new WireGuard key");
++        let wg_data = self
++            .device_service
++            .rotate_key(config.account_number, config.device.id.clone())
++            .await?;
++        self.send_command(|tx| AccountManagerCommand::LeaseRotated(config.device.id, wg_data, tx))
++            .await?;
++        Ok(true)
++    }
++
++    /// Explicit takeover after the concurrent-use tripwire fired: clear `stale`, then take.
++    pub async fn takeover_device_lease(&self, expected_device_id: DeviceId) -> Result<bool, Error> {
++        self.send_command(|tx| AccountManagerCommand::ClearLeaseStale(expected_device_id, tx))
++            .await?;
++        self.take_device_lease().await
++    }
++
++    /// Leave the lease. The device is deleted from the account only if `remove_device`.
++    pub async fn leave_device_lease(
++        &self,
++        expected_device_id: DeviceId,
++        remove_device: bool,
++    ) -> Result<(), Error> {
++        self.send_command(|tx| {
++            AccountManagerCommand::LeaveLease(expected_device_id, remove_device, tx)
++        })
++        .await
++    }
++
++    /// Status of the device share. Contains no secrets.
++    pub async fn device_share_info(&self) -> DeviceShareInfo {
++        let (device_name, revoked_locally) = match self.data().await {
++            Ok(state) => (
++                state
++                    .device()
++                    .map(|d| d.device.name.clone())
++                    .unwrap_or_default(),
++                matches!(state, PrivateDeviceState::Revoked),
++            ),
++            Err(_) => (String::new(), false),
++        };
++        let empty = |state| DeviceShareInfo {
++            state,
++            mode: String::new(),
++            device_id: String::new(),
++            device_name: String::new(),
++            recent_takeovers: 0,
++        };
++        match read_share_record(&self.settings_dir) {
++            ShareRecord::Absent => empty(ShareState::NotShared),
++            ShareRecord::Unusable => empty(ShareState::Corrupt),
++            ShareRecord::Lease(record) => DeviceShareInfo {
++                state: match record.state {
++                    LeaseState::Active if revoked_locally => ShareState::Revoked,
++                    LeaseState::Active => ShareState::Healthy,
++                    LeaseState::Stale => ShareState::Stale,
++                    LeaseState::Revoked => ShareState::Revoked,
++                },
++                recent_takeovers: u32::try_from(record.recent_takeovers(Utc::now()))
++                    .unwrap_or(u32::MAX),
++                mode: record.mode,
++                device_id: record.device_id,
++                device_name,
++            },
++        }
++    }
++
++    /// True if a share record blocks tunnel parameters (stale, revoked or unusable record).
++    pub fn device_share_blocks_tunnel(&self) -> bool {
++        match read_share_record(&self.settings_dir) {
++            ShareRecord::Absent => false,
++            ShareRecord::Unusable => true,
++            ShareRecord::Lease(record) => record.state != LeaseState::Active,
++        }
++    }
++
++    pub fn set_tunnel_active(&self, active: bool) {
++        self.tunnel_active.store(active, Ordering::SeqCst);
++    }
++
+     pub async fn shutdown(self) {
+         let (tx, rx) = oneshot::channel();
+         let _ = self
+@@ -436,6 +695,7 @@ pub(crate) struct AccountManager {
+     expiry_requests: Vec<ResponseTx<DateTime<Utc>>>,
+     rotation_requests: Vec<ResponseTx<()>>,
+     data_requests: Vec<ResponseTx<PrivateDeviceState>>,
++    tunnel_active: Arc<AtomicBool>,
+ }
+ 
+ impl AccountManager {
+@@ -456,6 +716,7 @@ impl AccountManager {
+         let (cmd_tx, cmd_rx) = mpsc::unbounded();
+ 
+         let device_service = DeviceService::new(rest_handle, api_availability);
++        let tunnel_active = Arc::new(AtomicBool::new(false));
+         let manager = AccountManager {
+             cacher,
+             settings_dir: settings_dir.to_path_buf(),
+@@ -469,11 +730,14 @@ impl AccountManager {
+             expiry_requests: vec![],
+             rotation_requests: vec![],
+             data_requests: vec![],
++            tunnel_active: tunnel_active.clone(),
+         };
+ 
+         tokio::spawn(manager.run(cmd_rx));
+         let handle = AccountManagerHandle {
+             cmd_tx,
++            settings_dir: settings_dir.to_path_buf(),
++            tunnel_active,
+             account_service,
+             device_service,
+         };
+@@ -515,6 +779,34 @@ impl AccountManager {
+                             current_api_call.clear();
+                             self.logout(tx).await;
+                         }
++                        Some(AccountManagerCommand::AdoptLease(data, confirm, tx)) => {
++                            if current_api_call.is_logging_in() {
++                                let _ = tx.send(Err(Error::AccountChange));
++                                continue;
++                            }
++                            current_api_call.clear();
++                            let _ = tx.send(self.adopt_lease(data, confirm).await);
++                        }
++                        Some(AccountManagerCommand::LeaseRotated(id, wg_data, tx)) => {
++                            current_api_call.clear();
++                            let _ = tx.send(self.lease_rotated(id, wg_data).await);
++                        }
++                        Some(AccountManagerCommand::LeaseRevoked(id, tx)) => {
++                            current_api_call.clear();
++                            let _ = tx.send(self.lease_revoked(id).await);
++                        }
++                        Some(AccountManagerCommand::ClearLeaseStale(id, tx)) => {
++                            let _ = tx.send(self.update_lease(&id, |record| {
++                                if record.state == LeaseState::Stale {
++                                    record.state = LeaseState::Active;
++                                    record.takeovers.clear();
++                                }
++                            }));
++                        }
++                        Some(AccountManagerCommand::LeaveLease(id, remove_device, tx)) => {
++                            current_api_call.clear();
++                            self.leave_lease(id, remove_device, tx).await;
++                        }
+                         Some(AccountManagerCommand::SetData(data, tx)) => {
+                             let _ = tx.send(self.set(PrivateDeviceEvent::Login(data)).await);
+                         }
+@@ -841,6 +1133,7 @@ impl AccountManager {
+             .data
+             .device()
+             .expect("Received a validation response whilst having no device data");
++        let mut lease_rotation = false;
+ 
+         match response {
+             Ok(new_device) => {
+@@ -870,8 +1163,45 @@ impl AccountManager {
+                             );
+                         }
+                     }
++                } else if let ShareRecord::Lease(mut record) = read_share_record(&self.settings_dir)
++                {
++                    let blocked = if record.state != LeaseState::Active {
++                        true
++                    } else if self.tunnel_active.load(Ordering::SeqCst) {
++                        let tripped = record.record_takeover(Utc::now());
++                        if let Err(error) = write_lease_record(&self.settings_dir, &record) {
++                            log::error!(
++                                "{}",
++                                error.display_chain_with_msg("Failed to save device lease record")
++                            );
++                            // Fail closed: do not re-take if the takeover cannot be counted.
++                            true
++                        } else {
++                            if tripped {
++                                log::warn!(
++                                    "Leased device was taken over repeatedly while connected; blocking as stale"
++                                );
++                            }
++                            tripped
++                        }
++                    } else {
++                        false
++                    };
++                    if blocked {
++                        Self::drain_requests(&mut self.validation_requests, || {
++                            Err(Error::DeviceLeaseBlocked)
++                        });
++                        Self::drain_requests(&mut self.rotation_requests, || {
++                            Err(Error::DeviceLeaseBlocked)
++                        });
++                    } else {
++                        log::debug!("Re-taking leased device with a new WireGuard key");
++                        lease_rotation = true;
++                    }
+                 } else if share_record_present(&self.settings_dir) {
+-                    log::warn!("Device pubkey mismatch while shared; refusing automatic key rotation");
++                    log::warn!(
++                        "Device pubkey mismatch while shared; refusing automatic key rotation"
++                    );
+                     Self::drain_requests(&mut self.validation_requests, || {
+                         Err(Error::DeviceShareRotationDisabled)
+                     });
+@@ -895,7 +1225,7 @@ impl AccountManager {
+         }
+ 
+         if (!self.rotation_requests.is_empty() || !self.validation_requests.is_empty())
+-            && !share_record_present(&self.settings_dir)
++            && (lease_rotation || !share_record_present(&self.settings_dir))
+             && let Some(updated_config) = self.data.device()
+         {
+             let device_service = self.device_service.clone();
+@@ -1158,6 +1488,107 @@ impl AccountManager {
+         Ok(())
+     }
+ 
++    /// Write the lease record first (so a crash never leaves an unguarded adopted device),
++    /// then switch to the adopted device, then delete the replaced device if confirmed.
++    async fn adopt_lease(
++        &mut self,
++        data: PrivateAccountAndDevice,
++        confirm_remove_current_device: bool,
++    ) -> Result<(), Error> {
++        if share_record_present(&self.settings_dir) {
++            return Err(Error::DeviceShareActive);
++        }
++        let old_config = self
++            .data
++            .device()
++            .filter(|old| old.device.id != data.device.id)
++            .cloned();
++        if old_config.is_some() && !confirm_remove_current_device {
++            return Err(Error::DeviceLeaseConfirmRequired);
++        }
++        let record = LeaseRecord::new(data.device.id.clone(), Utc::now());
++        write_lease_record(&self.settings_dir, &record)?;
++        self.set(PrivateDeviceEvent::Login(data)).await?;
++        if let Some(old_config) = old_config {
++            log::info!("Removing this install's previous device after adopting a leased device");
++            tokio::spawn(self.logout_api_call(old_config));
++        }
++        Ok(())
++    }
++
++    fn update_lease(
++        &self,
++        expected_device_id: &DeviceId,
++        update: impl FnOnce(&mut LeaseRecord),
++    ) -> Result<(), Error> {
++        let mut record = match read_share_record(&self.settings_dir) {
++            ShareRecord::Absent => return Err(Error::NoDeviceLease),
++            ShareRecord::Unusable => return Err(Error::DeviceShareUnusable),
++            ShareRecord::Lease(record) => record,
++        };
++        if &record.device_id != expected_device_id {
++            return Err(Error::DeviceLeaseMismatch);
++        }
++        update(&mut record);
++        write_lease_record(&self.settings_dir, &record)
++    }
++
++    async fn lease_rotated(&mut self, id: DeviceId, wg_data: WireguardData) -> Result<(), Error> {
++        let mut config = self
++            .data
++            .device()
++            .cloned()
++            .ok_or(Error::DeviceLeaseMismatch)?;
++        if config.device.id != id {
++            return Err(Error::DeviceLeaseMismatch);
++        }
++        config.device.wg_data = wg_data;
++        self.set(PrivateDeviceEvent::RotatedKey(config)).await?;
++        Self::drain_requests(&mut self.rotation_requests, || Ok(()));
++        Self::drain_requests(&mut self.validation_requests, || Ok(()));
++        Ok(())
++    }
++
++    async fn lease_revoked(&mut self, id: DeviceId) -> Result<(), Error> {
++        self.update_lease(&id, |record| record.state = LeaseState::Revoked)?;
++        self.revoke_device(|| Error::InvalidDevice).await;
++        Ok(())
++    }
++
++    async fn leave_lease(&mut self, id: DeviceId, remove_device: bool, tx: ResponseTx<()>) {
++        let device_matches = self.data.device().map(|d| &d.device.id) == Some(&id);
++        let record_matches = match read_share_record(&self.settings_dir) {
++            ShareRecord::Lease(record) => record.device_id == id,
++            ShareRecord::Unusable => device_matches,
++            ShareRecord::Absent => {
++                let _ = tx.send(Err(Error::NoDeviceLease));
++                return;
++            }
++        };
++        if !record_matches {
++            let _ = tx.send(Err(Error::DeviceLeaseMismatch));
++            return;
++        }
++        if remove_device {
++            // Without the record, upstream logout deletes the device from the account.
++            if let Err(err) = remove_share_record(&self.settings_dir) {
++                let _ = tx.send(Err(err));
++                return;
++            }
++            self.logout(tx).await;
++        } else {
++            // Leave locally first, while the record still prevents the server delete.
++            let (inner_tx, inner_rx) = oneshot::channel();
++            self.logout(inner_tx).await;
++            let result = match inner_rx.await {
++                Ok(Ok(())) => remove_share_record(&self.settings_dir),
++                Ok(Err(err)) => Err(err),
++                Err(_) => Err(Error::Cancelled),
++            };
++            let _ = tx.send(result);
++        }
++    }
++
+     fn initiate_key_rotation(
+         &self,
+     ) -> Result<impl Future<Output = Result<WireguardData, Error>> + use<>, Error> {
+@@ -1372,6 +1803,10 @@ impl TunnelStateChangeHandler {
+     /// Handle state transitions and optionally check the device/account validity. This should be
+     /// called during every tunnel state transition.
+     pub fn handle_state_transition(&mut self, new_state: &TunnelStateTransition) {
++        self.manager.set_tunnel_active(matches!(
++            new_state,
++            TunnelStateTransition::Connecting(_) | TunnelStateTransition::Connected(_)
++        ));
+         if let Some(attempt) = Self::update_retry_counter(new_state, self.wg_retry_attempt) {
+             self.wg_retry_attempt = attempt;
+             Self::update_retry_bool(new_state, self.can_retry.clone());
+@@ -1574,3 +2009,48 @@ mod test {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod lease_record_io_test {
++    use super::*;
++
++    fn scratch_dir(name: &str) -> std::path::PathBuf {
++        let dir =
++            std::env::temp_dir().join(format!("mullvad-lease-test-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    #[test]
++    fn lease_record_file_round_trip_and_fail_closed() {
++        let dir = scratch_dir("io");
++        assert!(matches!(read_share_record(&dir), ShareRecord::Absent));
++        assert!(!share_record_present(&dir));
++
++        let record = LeaseRecord::new("dev-1".into(), Utc::now());
++        write_lease_record(&dir, &record).unwrap();
++        // Rewrite over an existing file (atomic replace) and leave no temp file behind.
++        write_lease_record(&dir, &record).unwrap();
++        assert!(!dir.join(format!("{SHARE_CACHE_FILENAME}.tmp")).exists());
++        match read_share_record(&dir) {
++            ShareRecord::Lease(read) => assert_eq!(read, record),
++            other => panic!("unexpected {other:?}"),
++        }
++        assert!(share_record_present(&dir));
++
++        std::fs::write(dir.join(SHARE_CACHE_FILENAME), b"{not json").unwrap();
++        assert!(matches!(read_share_record(&dir), ShareRecord::Unusable));
++        assert!(share_record_present(&dir));
++
++        let mut other = record.clone();
++        other.mode = "vault".into();
++        std::fs::write(dir.join(SHARE_CACHE_FILENAME), other.to_json()).unwrap();
++        assert!(matches!(read_share_record(&dir), ShareRecord::Unusable));
++
++        remove_share_record(&dir).unwrap();
++        remove_share_record(&dir).unwrap();
++        assert!(matches!(read_share_record(&dir), ShareRecord::Absent));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/mullvad-daemon/src/lib.rs b/mullvad-daemon/src/lib.rs
+index 5471123111..0e5709f7a5 100644
+--- a/mullvad-daemon/src/lib.rs
++++ b/mullvad-daemon/src/lib.rs
+@@ -157,6 +157,9 @@ pub enum Error {
+     #[error("Failed to log in to account")]
+     LoginError(#[source] device::Error),
+ 
++    #[error("Device share operation failed")]
++    DeviceShareError(#[source] device::Error),
++
+     #[error("Failed to log out of account")]
+     LogoutError(#[source] device::Error),
+ 
+@@ -275,6 +278,21 @@ pub enum DaemonCommand {
+     LogoutAccount(ResponseTx<(), Error>),
+     /// Return the current device configuration.
+     GetDevice(ResponseTx<DeviceState, Error>),
++    /// Burrow: status of the device share/lease.
++    GetDeviceShareStatus(ResponseTx<device::DeviceShareInfo, Error>),
++    /// Burrow: adopt an existing device as a lease (account number, device id, confirm removal).
++    AdoptDevice(
++        ResponseTx<device::DeviceShareInfo, Error>,
++        AccountNumber,
++        DeviceId,
++        bool,
++    ),
++    /// Burrow: take the leased device (rotate onto it if another install holds it).
++    TakeDeviceLease(ResponseTx<(bool, device::DeviceShareInfo), Error>),
++    /// Burrow: clear a stale lease for the expected device id and take it.
++    TakeoverDeviceShare(ResponseTx<device::DeviceShareInfo, Error>, DeviceId),
++    /// Burrow: leave the lease; delete the device from the account only if requested.
++    LeaveDeviceShare(ResponseTx<(), Error>, DeviceId, bool),
+     /// Update/check the current device, if there is one.
+     UpdateDevice(ResponseTx<(), Error>),
+     /// Return all the devices for a given account number.
+@@ -1538,6 +1556,15 @@ impl Daemon {
+             LoginAccount(tx, account_number) => self.on_login_account(tx, account_number),
+             LogoutAccount(tx) => self.on_logout_account(tx),
+             GetDevice(tx) => self.on_get_device(tx),
++            GetDeviceShareStatus(tx) => self.on_get_device_share_status(tx),
++            AdoptDevice(tx, account_number, device_id, confirm) => {
++                self.on_adopt_device(tx, account_number, device_id, confirm)
++            }
++            TakeDeviceLease(tx) => self.on_take_device_lease(tx),
++            TakeoverDeviceShare(tx, device_id) => self.on_takeover_device_share(tx, device_id),
++            LeaveDeviceShare(tx, device_id, remove_device) => {
++                self.on_leave_device_share(tx, device_id, remove_device)
++            }
+             UpdateDevice(tx) => self.on_update_device(tx),
+             ListDevices(tx, account_number) => self.on_list_devices(tx, account_number),
+             RemoveDevice(tx, account_number, device_id) => {
+@@ -2123,6 +2150,102 @@ impl Daemon {
+         });
+     }
+ 
++    fn on_get_device_share_status(&mut self, tx: ResponseTx<device::DeviceShareInfo, Error>) {
++        let account_manager = self.account_manager.clone();
++        tokio::spawn(async move {
++            let info = account_manager.device_share_info().await;
++            Self::oneshot_send(tx, Ok(info), "get_device_share_status response");
++        });
++    }
++
++    fn on_adopt_device(
++        &mut self,
++        tx: ResponseTx<device::DeviceShareInfo, Error>,
++        account_number: AccountNumber,
++        device_id: DeviceId,
++        confirm_remove_current_device: bool,
++    ) {
++        let account_manager = self.account_manager.clone();
++        let availability = self.api_runtime.availability_handle();
++        tokio::spawn(async move {
++            let result = async {
++                account_manager
++                    .adopt_device(account_number, device_id, confirm_remove_current_device)
++                    .await
++                    .map_err(|error| {
++                        log::error!("{}", error.display_chain_with_msg("Adopting device failed"));
++                        Error::DeviceShareError(error)
++                    })?;
++                availability.resume_background();
++                Ok(account_manager.device_share_info().await)
++            };
++            Self::oneshot_send(tx, result.await, "adopt_device response");
++        });
++    }
++
++    fn on_take_device_lease(&mut self, tx: ResponseTx<(bool, device::DeviceShareInfo), Error>) {
++        let account_manager = self.account_manager.clone();
++        tokio::spawn(async move {
++            let result = async {
++                let rotated = account_manager.take_device_lease().await.map_err(|error| {
++                    log::error!(
++                        "{}",
++                        error.display_chain_with_msg("Device lease take failed")
++                    );
++                    Error::DeviceShareError(error)
++                })?;
++                Ok((rotated, account_manager.device_share_info().await))
++            };
++            Self::oneshot_send(tx, result.await, "take_device_lease response");
++        });
++    }
++
++    fn on_takeover_device_share(
++        &mut self,
++        tx: ResponseTx<device::DeviceShareInfo, Error>,
++        device_id: DeviceId,
++    ) {
++        let account_manager = self.account_manager.clone();
++        tokio::spawn(async move {
++            let result = async {
++                account_manager
++                    .takeover_device_lease(device_id)
++                    .await
++                    .map_err(|error| {
++                        log::error!(
++                            "{}",
++                            error.display_chain_with_msg("Device lease takeover failed")
++                        );
++                        Error::DeviceShareError(error)
++                    })?;
++                Ok(account_manager.device_share_info().await)
++            };
++            Self::oneshot_send(tx, result.await, "takeover_device_share response");
++        });
++    }
++
++    fn on_leave_device_share(
++        &mut self,
++        tx: ResponseTx<(), Error>,
++        device_id: DeviceId,
++        remove_device: bool,
++    ) {
++        let account_manager = self.account_manager.clone();
++        tokio::spawn(async move {
++            let result = account_manager
++                .leave_device_lease(device_id, remove_device)
++                .await
++                .map_err(|error| {
++                    log::error!(
++                        "{}",
++                        error.display_chain_with_msg("Leaving device lease failed")
++                    );
++                    Error::DeviceShareError(error)
++                });
++            Self::oneshot_send(tx, result, "leave_device_share response");
++        });
++    }
++
+     fn on_get_device(&mut self, tx: ResponseTx<DeviceState, Error>) {
+         let account_manager = self.account_manager.clone();
+         tokio::spawn(async move {
+diff --git a/mullvad-daemon/src/management_interface.rs b/mullvad-daemon/src/management_interface.rs
+index fecb22ffe1..024bb51e58 100644
+--- a/mullvad-daemon/src/management_interface.rs
++++ b/mullvad-daemon/src/management_interface.rs
+@@ -300,21 +300,46 @@ impl ManagementService for ManagementServiceImpl {
+         &self,
+         _: Request<()>,
+     ) -> ServiceResult<types::DeviceShareStatus> {
+-        let Ok(settings_dir) = mullvad_paths::settings_dir() else {
+-            return Ok(Response::new(types::DeviceShareStatus {
+-                state: types::device_share_status::State::Corrupt as i32,
+-                ..Default::default()
+-            }));
+-        };
+-        if !crate::device::share_record_present(&settings_dir) {
+-            return Ok(Response::new(types::DeviceShareStatus {
+-                state: types::device_share_status::State::NotShared as i32,
+-                ..Default::default()
+-            }));
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::GetDeviceShareStatus(tx))?;
++        let info = self.wait_for_result(rx).await?.map_err(map_daemon_error)?;
++        Ok(Response::new(device_share_status(info)))
++    }
++
++    async fn adopt_device(
++        &self,
++        request: Request<types::AdoptDeviceRequest>,
++    ) -> ServiceResult<types::DeviceShareStatus> {
++        log::debug!("adopt_device");
++        let request = request.into_inner();
++        if request.account_number.is_empty() || request.device_id.is_empty() {
++            return Err(Status::invalid_argument(
++                "account number and device id are required",
++            ));
+         }
+-        Err(Status::unimplemented(
+-            "device share status requires full daemon share support",
+-        ))
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::AdoptDevice(
++            tx,
++            request.account_number,
++            request.device_id,
++            request.confirm_remove_current_device,
++        ))?;
++        let info = self.wait_for_result(rx).await?.map_err(map_daemon_error)?;
++        Ok(Response::new(device_share_status(info)))
++    }
++
++    async fn take_device_lease(
++        &self,
++        _: Request<()>,
++    ) -> ServiceResult<types::TakeDeviceLeaseResult> {
++        log::debug!("take_device_lease");
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::TakeDeviceLease(tx))?;
++        let (rotated, info) = self.wait_for_result(rx).await?.map_err(map_daemon_error)?;
++        Ok(Response::new(types::TakeDeviceLeaseResult {
++            rotated,
++            status: Some(device_share_status(info)),
++        }))
+     }
+ 
+     async fn export_device_share(
+@@ -337,20 +362,38 @@ impl ManagementService for ManagementServiceImpl {
+ 
+     async fn takeover_device_share(
+         &self,
+-        _: Request<types::DeviceShareConfirm>,
++        request: Request<types::DeviceShareConfirm>,
+     ) -> ServiceResult<types::DeviceShareStatus> {
+-        Err(Status::unimplemented(
+-            "daemon does not support device sharing takeover",
+-        ))
++        log::debug!("takeover_device_share");
++        let expected_device_id = request.into_inner().expected_device_id;
++        if expected_device_id.is_empty() {
++            return Err(Status::invalid_argument("expected device id is required"));
++        }
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::TakeoverDeviceShare(tx, expected_device_id))?;
++        let info = self.wait_for_result(rx).await?.map_err(map_daemon_error)?;
++        Ok(Response::new(device_share_status(info)))
+     }
+ 
+     async fn leave_device_share(
+         &self,
+-        _: Request<types::DeviceShareLeaveRequest>,
++        request: Request<types::DeviceShareLeaveRequest>,
+     ) -> ServiceResult<()> {
+-        Err(Status::unimplemented(
+-            "daemon does not support device sharing leave",
+-        ))
++        log::debug!("leave_device_share");
++        let request = request.into_inner();
++        if request.expected_device_id.is_empty() {
++            return Err(Status::invalid_argument("expected device id is required"));
++        }
++        let (tx, rx) = oneshot::channel();
++        self.send_command_to_daemon(DaemonCommand::LeaveDeviceShare(
++            tx,
++            request.expected_device_id,
++            request.remove_device_from_account,
++        ))?;
++        self.wait_for_result(rx)
++            .await?
++            .map(Response::new)
++            .map_err(map_daemon_error)
+     }
+ 
+     async fn set_show_beta_releases(&self, request: Request<bool>) -> ServiceResult<()> {
+@@ -1677,6 +1720,7 @@ fn map_daemon_error(error: crate::Error) -> Status {
+         DaemonError::SettingsError(error) => Status::from(error),
+         DaemonError::AlreadyLoggedIn => Status::already_exists(error.to_string()),
+         DaemonError::LoginError(error) => map_device_error(&error),
++        DaemonError::DeviceShareError(error) => map_device_error(&error),
+         DaemonError::LogoutError(error) => map_device_error(&error),
+         DaemonError::DeleteAccountError(error) => map_device_error(&error),
+         DaemonError::KeyRotationError(error) => map_device_error(&error),
+@@ -1755,10 +1799,39 @@ fn map_device_error(error: &device::Error) -> Status {
+         device::Error::UsedVoucher => Status::new(Code::ResourceExhausted, USED_VOUCHER_MESSAGE),
+         device::Error::DeviceIoError(_error) => Status::new(Code::Unavailable, error.to_string()),
+         device::Error::OtherRestError(error) => map_rest_error(error),
++        device::Error::DeviceShareActive
++        | device::Error::DeviceShareRotationDisabled
++        | device::Error::DeviceLeaseConfirmRequired
++        | device::Error::NoDeviceLease
++        | device::Error::DeviceShareUnusable
++        | device::Error::DeviceLeaseMismatch
++        | device::Error::DeviceLeaseBlocked => {
++            Status::new(Code::FailedPrecondition, error.to_string())
++        }
+         _ => Status::new(Code::Unknown, error.to_string()),
+     }
+ }
+ 
++/// Burrow: converts device share info (no secrets) into the RPC status message.
++fn device_share_status(info: device::DeviceShareInfo) -> types::DeviceShareStatus {
++    use types::device_share_status::State;
++    let state = match info.state {
++        device::ShareState::NotShared => State::NotShared,
++        device::ShareState::Healthy => State::Healthy,
++        device::ShareState::Stale => State::Stale,
++        device::ShareState::Revoked => State::Revoked,
++        device::ShareState::Corrupt => State::Corrupt,
++    };
++    types::DeviceShareStatus {
++        state: state as i32,
++        device_name: info.device_name,
++        device_id: info.device_id,
++        mode: info.mode,
++        recent_takeovers: info.recent_takeovers,
++        ..Default::default()
++    }
++}
++
+ /// Converts an instance of [`crate::account_history::Error`] into a tonic status.
+ fn map_account_history_error(error: account_history::Error) -> Status {
+     match error {
+diff --git a/mullvad-daemon/src/tunnel.rs b/mullvad-daemon/src/tunnel.rs
+index 94173c5c02..2eb505d296 100644
+--- a/mullvad-daemon/src/tunnel.rs
++++ b/mullvad-daemon/src/tunnel.rs
+@@ -191,6 +191,10 @@ impl InnerParametersGenerator {
+     }
+ 
+     async fn device(&self) -> Result<PrivateAccountAndDevice, Error> {
++        // Burrow: a stale, revoked or unusable device lease keeps the tunnel blocked.
++        if self.account_manager.device_share_blocks_tunnel() {
++            return Err(Error::Device(DeviceError::DeviceLeaseBlocked));
++        }
+         let device_state = self.account_manager.data().await?;
+         device_state.into_device().ok_or(Error::NoAuthDetails)
+     }
+diff --git a/mullvad-management-interface/proto/management_interface.proto b/mullvad-management-interface/proto/management_interface.proto
+index d1d95bd387..1e86a40879 100644
+--- a/mullvad-management-interface/proto/management_interface.proto
++++ b/mullvad-management-interface/proto/management_interface.proto
+@@ -50,6 +50,10 @@ service ManagementService {
+   rpc ImportDeviceShare(DeviceShareImportRequest) returns (DeviceShareStatus) {}
+   rpc TakeoverDeviceShare(DeviceShareConfirm) returns (DeviceShareStatus) {}
+   rpc LeaveDeviceShare(DeviceShareLeaveRequest) returns (google.protobuf.Empty) {}
++  // Burrow device lease: take over an existing device of the account (never creates one).
++  rpc AdoptDevice(AdoptDeviceRequest) returns (DeviceShareStatus) {}
++  // Burrow device lease: put this install's key on the leased device if another install took it.
++  rpc TakeDeviceLease(google.protobuf.Empty) returns (TakeDeviceLeaseResult) {}
+   rpc SetShowBetaReleases(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetLockdownMode(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetAutoConnect(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+@@ -1087,4 +1091,19 @@ message DeviceShareStatus {
+   string device_id = 3;
+   uint64 key_generation = 4;
+   repeated string bound_factors = 5;
++  // "lease" for a device lease; empty when not shared or unreadable.
++  string mode = 6;
++  // Lease mode: takeovers by another install while connected in the last 24 h.
++  uint32 recent_takeovers = 7;
++}
++
++message AdoptDeviceRequest {
++  string account_number = 1;
++  string device_id = 2;
++  bool confirm_remove_current_device = 3;
++}
++
++message TakeDeviceLeaseResult {
++  bool rotated = 1;
++  DeviceShareStatus status = 2;
+ }
+diff --git a/mullvad-types/Cargo.toml b/mullvad-types/Cargo.toml
+index d2e80d2b67..06daecfa55 100644
+--- a/mullvad-types/Cargo.toml
++++ b/mullvad-types/Cargo.toml
+@@ -16,6 +16,7 @@ log = { workspace = true }
+ mullvad-version = { path = "../mullvad-version", features = ["serde"] }
+ regex = "1"
+ serde = { workspace = true, features = ["derive"] }
++serde_json = { workspace = true }
+ talpid-types = { path = "../talpid-types" }
+ thiserror = { workspace = true }
+ uuid = { version = "1.4.1", features = ["serde", "v4"] }
+diff --git a/mullvad-types/src/device_lease.rs b/mullvad-types/src/device_lease.rs
+new file mode 100644
+index 0000000000..8ff9dc593e
+--- /dev/null
++++ b/mullvad-types/src/device_lease.rs
+@@ -0,0 +1,242 @@
++//! Burrow: device lease record (`device-share.json`, mode `"lease"`).
++//!
++//! Several OS installs on one machine share one Mullvad device id. Each install holds its own
++//! WireGuard key and "takes" the device by replacing the device's pubkey before it connects.
++//! The record never contains an account number or a private key.
++//!
++//! Everything here is pure (no I/O) so it can be tested without a daemon.
++
++use chrono::{DateTime, Duration, Utc};
++use serde::{Deserialize, Serialize};
++
++/// Current record format version.
++pub const LEASE_RECORD_VERSION: u32 = 1;
++
++/// The only share mode this daemon understands. Other modes (e.g. a future vault mode) are
++/// rejected, which callers must treat as "record present but unusable" (fail closed).
++pub const LEASE_MODE: &str = "lease";
++
++/// Window over which takeovers-while-connected are counted.
++pub const TRIPWIRE_WINDOW_HOURS: i64 = 24;
++
++/// More than this many takeovers inside the window trips the concurrent-use guard.
++pub const TRIPWIRE_MAX_TAKEOVERS: usize = 2;
++
++/// Upper bound on the stored log, so the file cannot grow without limit.
++const MAX_LOGGED_TAKEOVERS: usize = 16;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
++#[serde(rename_all = "snake_case")]
++pub enum LeaseState {
++    /// Normal: this install takes the device before each connect.
++    #[default]
++    Active,
++    /// Concurrent-use tripwire fired; no automatic re-take until an explicit takeover.
++    Stale,
++    /// The device no longer exists on the account.
++    Revoked,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct LeaseRecord {
++    pub version: u32,
++    pub mode: String,
++    pub device_id: String,
++    pub created: DateTime<Utc>,
++    /// Times at which the device was found taken by another install while this one was
++    /// connecting or connected.
++    #[serde(default)]
++    pub takeovers: Vec<DateTime<Utc>>,
++    #[serde(default)]
++    pub state: LeaseState,
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum LeaseRecordError {
++    #[error("Malformed device share record")]
++    Malformed(#[source] serde_json::Error),
++    #[error("Unsupported device share record version {0}")]
++    UnsupportedVersion(u32),
++    #[error("Unsupported device share mode")]
++    UnsupportedMode,
++    #[error("Device share record has an empty device id")]
++    EmptyDeviceId,
++}
++
++impl LeaseRecord {
++    pub fn new(device_id: String, now: DateTime<Utc>) -> Self {
++        Self {
++            version: LEASE_RECORD_VERSION,
++            mode: LEASE_MODE.to_owned(),
++            device_id,
++            created: now,
++            takeovers: Vec::new(),
++            state: LeaseState::Active,
++        }
++    }
++
++    /// Parse and validate a record. Any error means the caller must fail closed.
++    pub fn parse(data: &[u8]) -> Result<Self, LeaseRecordError> {
++        let record: LeaseRecord =
++            serde_json::from_slice(data).map_err(LeaseRecordError::Malformed)?;
++        if record.version != LEASE_RECORD_VERSION {
++            return Err(LeaseRecordError::UnsupportedVersion(record.version));
++        }
++        if record.mode != LEASE_MODE {
++            return Err(LeaseRecordError::UnsupportedMode);
++        }
++        if record.device_id.trim().is_empty() {
++            return Err(LeaseRecordError::EmptyDeviceId);
++        }
++        Ok(record)
++    }
++
++    pub fn to_json(&self) -> Vec<u8> {
++        serde_json::to_vec_pretty(self).expect("lease record is always serializable")
++    }
++
++    /// Takeovers within the tripwire window ending at `now`.
++    pub fn recent_takeovers(&self, now: DateTime<Utc>) -> usize {
++        recent_takeovers(&self.takeovers, now)
++    }
++
++    /// Record a takeover that happened while connected, prune old entries, and return whether
++    /// the tripwire fired (in which case the state becomes [`LeaseState::Stale`]).
++    pub fn record_takeover(&mut self, now: DateTime<Utc>) -> bool {
++        self.takeovers = record_takeover(&self.takeovers, now);
++        let tripped = tripwire_tripped(&self.takeovers, now);
++        if tripped {
++            self.state = LeaseState::Stale;
++        }
++        tripped
++    }
++}
++
++fn in_window(t: &DateTime<Utc>, now: DateTime<Utc>) -> bool {
++    let start = now - Duration::hours(TRIPWIRE_WINDOW_HOURS);
++    *t > start && *t <= now
++}
++
++/// Number of takeovers inside the window ending at `now`. Future timestamps (clock went
++/// backwards) are not counted.
++pub fn recent_takeovers(log: &[DateTime<Utc>], now: DateTime<Utc>) -> usize {
++    log.iter().filter(|t| in_window(t, now)).count()
++}
++
++/// New log with `now` appended and entries outside the window dropped, capped in size.
++pub fn record_takeover(log: &[DateTime<Utc>], now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
++    let mut out: Vec<_> = log.iter().copied().filter(|t| in_window(t, now)).collect();
++    out.push(now);
++    if out.len() > MAX_LOGGED_TAKEOVERS {
++        let excess = out.len() - MAX_LOGGED_TAKEOVERS;
++        out.drain(0..excess);
++    }
++    out
++}
++
++/// True when more than [`TRIPWIRE_MAX_TAKEOVERS`] takeovers happened in the window.
++pub fn tripwire_tripped(log: &[DateTime<Utc>], now: DateTime<Utc>) -> bool {
++    recent_takeovers(log, now) > TRIPWIRE_MAX_TAKEOVERS
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    fn t0() -> DateTime<Utc> {
++        DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
++            .unwrap()
++            .with_timezone(&Utc)
++    }
++
++    #[test]
++    fn lease_record_round_trip() {
++        let mut rec = LeaseRecord::new("dev-123".into(), t0());
++        rec.record_takeover(t0());
++        let parsed = LeaseRecord::parse(&rec.to_json()).unwrap();
++        assert_eq!(parsed, rec);
++        let text = String::from_utf8(rec.to_json()).unwrap();
++        assert!(text.contains("\"mode\": \"lease\""));
++        assert!(!text.contains("account"));
++        assert!(!text.contains("key"));
++    }
++
++    #[test]
++    fn lease_record_unknown_mode_rejected() {
++        let mut rec = LeaseRecord::new("dev".into(), t0());
++        rec.mode = "vault".into();
++        assert!(matches!(
++            LeaseRecord::parse(&rec.to_json()),
++            Err(LeaseRecordError::UnsupportedMode)
++        ));
++    }
++
++    #[test]
++    fn lease_record_bad_version_rejected() {
++        let mut rec = LeaseRecord::new("dev".into(), t0());
++        rec.version = 99;
++        assert!(matches!(
++            LeaseRecord::parse(&rec.to_json()),
++            Err(LeaseRecordError::UnsupportedVersion(99))
++        ));
++    }
++
++    #[test]
++    fn lease_record_corrupt_rejected() {
++        for data in [&b""[..], b"{", b"null", b"{\"version\":1}", b"\xff\xfe"] {
++            assert!(LeaseRecord::parse(data).is_err());
++        }
++        // Unknown fields (e.g. someone storing secrets) are rejected too.
++        let json = br#"{"version":1,"mode":"lease","device_id":"d","created":"2026-11-30T12:00:00Z","account_number":"1"}"#;
++        assert!(LeaseRecord::parse(json).is_err());
++        let empty =
++            br#"{"version":1,"mode":"lease","device_id":" ","created":"2026-11-30T12:00:00Z"}"#;
++        assert!(matches!(
++            LeaseRecord::parse(empty),
++            Err(LeaseRecordError::EmptyDeviceId)
++        ));
++    }
++
++    #[test]
++    fn lease_tripwire_counts_within_window() {
++        let now = t0();
++        let mut rec = LeaseRecord::new("d".into(), now);
++        assert!(!rec.record_takeover(now - Duration::hours(3)));
++        assert!(!rec.record_takeover(now - Duration::hours(2)));
++        assert_eq!(rec.state, LeaseState::Active);
++        assert!(rec.record_takeover(now));
++        assert_eq!(rec.state, LeaseState::Stale);
++        assert_eq!(rec.recent_takeovers(now), 3);
++    }
++
++    #[test]
++    fn lease_tripwire_ignores_old_and_future_entries() {
++        let now = t0();
++        let log = vec![
++            now - Duration::hours(30),
++            now - Duration::hours(25),
++            now - Duration::hours(24), // exactly at the edge: outside
++            now + Duration::hours(1),  // future: ignored
++        ];
++        assert_eq!(recent_takeovers(&log, now), 0);
++        let log = record_takeover(&log, now);
++        assert_eq!(log, vec![now]);
++        assert!(!tripwire_tripped(&log, now));
++        // Two more in-window events trip it; a day later it is clear again.
++        let log = record_takeover(&record_takeover(&log, now), now);
++        assert!(tripwire_tripped(&log, now));
++        assert!(!tripwire_tripped(&log, now + Duration::hours(25)));
++    }
++
++    #[test]
++    fn lease_takeover_log_is_capped() {
++        let now = t0();
++        let mut log = Vec::new();
++        for i in 0..100 {
++            log = record_takeover(&log, now + Duration::seconds(i));
++        }
++        assert_eq!(log.len(), MAX_LOGGED_TAKEOVERS);
++        assert_eq!(*log.last().unwrap(), now + Duration::seconds(99));
++    }
++}
+diff --git a/mullvad-types/src/lib.rs b/mullvad-types/src/lib.rs
+index b76aa344e8..e7625d72e4 100644
+--- a/mullvad-types/src/lib.rs
++++ b/mullvad-types/src/lib.rs
+@@ -4,6 +4,7 @@ pub mod auth_failed;
+ pub mod constraints;
+ pub mod custom_list;
+ pub mod device;
++pub mod device_lease;
+ pub mod endpoint;
+ pub mod features;
+ pub mod location;

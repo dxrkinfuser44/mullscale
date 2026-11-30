@@ -1,0 +1,102 @@
+name: Upstream Drift
+
+on:
+  schedule:
+    # Weekly on Tuesday at 07:00 UTC
+    - cron: "0 7 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-mullvad-drift:
+    name: Check Mullvad submodule drift and patch compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and the upstream submodule
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 0
+
+      # Step outputs reach later scripts only through `env:`; upstream tag
+      # names are untrusted and must never be expanded into shell source.
+      - name: Check pinned revision vs latest upstream release tag
+        id: drift
+        run: |
+          set -euo pipefail
+          sub="third_party/mullvadvpn-app"
+          pinned_sha="$(git -C "$sub" rev-parse HEAD)"
+          recorded="$(sed -n 's/^commit=//p' docs/upstream/PINNED_REV)"
+          [ "$pinned_sha" = "$recorded" ] || { echo "gitlink $pinned_sha != PINNED_REV $recorded"; exit 1; }
+          pinned_tag="$(sed -n 's/^tag=//p' docs/upstream/PINNED_REV)"
+          [[ "$pinned_tag" =~ ^[0-9]{4}\.[0-9]+$ ]] || { echo "unexpected pinned tag"; exit 1; }
+
+          git -C "$sub" fetch --quiet --tags origin
+          # The newest stable desktop release tag (PINNED_REV's selection rule).
+          latest_tag="$(git -C "$sub" tag --list | grep -E '^[0-9]{4}\.[0-9]+$' | sort -V | tail -n 1)"
+          [[ "$latest_tag" =~ ^[0-9]{4}\.[0-9]+$ ]] || { echo "no release tag found"; exit 1; }
+          latest_sha="$(git -C "$sub" rev-parse "refs/tags/${latest_tag}^{commit}")"
+
+          {
+            echo "pinned_sha=${pinned_sha}"
+            echo "pinned_tag=${pinned_tag}"
+            echo "latest_tag=${latest_tag}"
+            echo "latest_sha=${latest_sha}"
+            if [ "$pinned_sha" != "$latest_sha" ]; then echo "drift=true"; else echo "drift=false"; fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the patch series applies to the pinned revision
+        id: patches_pinned
+        env:
+          PINNED_SHA: ${{ steps.drift.outputs.pinned_sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/apply-patches.sh third_party/mullvadvpn-app "$PINNED_SHA" "$RUNNER_TEMP/pinned"
+          echo "status=clean" >> "$GITHUB_OUTPUT"
+
+      - name: Try the patch series on the latest upstream tag
+        id: patches_latest
+        if: always() && steps.drift.outputs.drift == 'true'
+        env:
+          LATEST_SHA: ${{ steps.drift.outputs.latest_sha }}
+        run: |
+          set -euo pipefail
+          if bash scripts/ci/apply-patches.sh third_party/mullvadvpn-app "$LATEST_SHA" "$RUNNER_TEMP/latest"; then
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update upstream drift issue
+        if: always() && steps.drift.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST_TAG: ${{ steps.drift.outputs.latest_tag }}
+          LATEST_SHA: ${{ steps.drift.outputs.latest_sha }}
+          PINNED_TAG: ${{ steps.drift.outputs.pinned_tag }}
+          PINNED_SHA: ${{ steps.drift.outputs.pinned_sha }}
+          PINNED_STATUS: ${{ steps.patches_pinned.outputs.status || 'FAILED' }}
+          LATEST_STATUS: ${{ steps.patches_latest.outputs.status || 'unknown' }}
+        run: |
+          set -euo pipefail
+          title="Upstream Mullvad drift: ${LATEST_TAG} available (pinned: ${PINNED_TAG})"
+          body="$(printf '%s\n' \
+            "Upstream \`mullvad/mullvadvpn-app\` has a newer release tag than the pinned submodule revision." \
+            "" \
+            "- **Pinned revision:** \`${PINNED_TAG}\` (\`${PINNED_SHA}\`)" \
+            "- **Latest upstream release:** \`${LATEST_TAG}\` (\`${LATEST_SHA}\`)" \
+            "- **Patch series on the pinned revision:** \`${PINNED_STATUS}\`" \
+            "- **Patch series on the latest release:** \`${LATEST_STATUS}\`" \
+            "" \
+            "Review upstream changes, rebase \`patches/mullvad/\` if needed, and verify the Mode A/B leak tests before updating the pin.")"
+
+          existing="$(gh issue list --state open --search "in:title \"Upstream Mullvad drift: ${LATEST_TAG}\"" --json number --jq '.[0].number // empty')"
+          if [ -z "$existing" ]; then
+            gh issue create --title "$title" --body "$body"
+          else
+            echo "Open drift issue #${existing} already exists for ${LATEST_TAG}."
+          fi

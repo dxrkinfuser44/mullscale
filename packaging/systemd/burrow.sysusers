@@ -1,0 +1,2 @@
+# Operator group for the Burrow API socket. Add users to it explicitly.
+g burrow -

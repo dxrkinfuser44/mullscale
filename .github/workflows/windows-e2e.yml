@@ -1,0 +1,218 @@
+name: Windows end-to-end
+
+# Builds the real Windows stack (patched daemon, winfw, tailscaled, Burrow
+# binaries, MSI) and installs it on a disposable, elevated windows-latest
+# runner, next to the stock Mullvad VPN and Tailscale apps.
+# Checks: tests/windows/ci/e2e.ps1. Never run that script outside CI.
+#
+# The MSI built here uses build-msi.ps1 -AllowUnreviewedForCiTest: the
+# patched daemon's digest is not yet reviewed and pinned in
+# packaging/checksums.toml, so its computed digest is printed instead of
+# checked. The MSI name ends in -UNREVIEWED-CI-TEST; it is not a release.
+
+on:
+  push:
+    branches: ["claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PROTOC_VERSION: "29.3"
+
+jobs:
+  build:
+    name: Build daemon, tailscaled and MSI
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          $files = @(Get-ChildItem -Path tests/windows, scripts, packaging/windows -Recurse -Filter *.ps1 -File)
+          foreach ($f in $files) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
+          }
+          Write-Host "Parsed $($files.Count) script(s)."
+          if ($failed) { exit 1 }
+
+      - name: Fetch pinned upstream paths for the workspace (sparse, patched)
+        shell: bash
+        run: bash scripts/ci/fetch-upstream-sparse.sh
+
+      - name: Restore built daemon
+        id: daemon-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: dist/windows
+          key: windows-daemon-v1-${{ hashFiles('docs/upstream/PINNED_REV', 'patches/mullvad/*.patch', 'scripts/build-mullvad-daemon.ps1', 'scripts/ci/repro-env.ps1') }}
+
+      - name: Install toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          # protoc for the daemon's and the workspace's build scripts.
+          $zip = "$env:RUNNER_TEMP\protoc.zip"
+          # Release downloads redirect to short-lived signed URLs, which have
+          # failed with "jwt:expired"; retry instead of failing the job.
+          $uri = "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip"
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $zip; break }
+            catch { if ($i -eq 5) { throw }; Write-Host "protoc download attempt $i failed: $($_.Exception.Message)"; Start-Sleep -Seconds (5 * $i) }
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath C:\protoc -Force
+          "PROTOC=C:\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
+          & C:\protoc\bin\protoc.exe --version
+          dotnet tool install --global wix --version 5.0.2
+          wix --version
+
+      - name: Fetch the pinned upstream tree (short path, no checkout)
+        if: steps.daemon-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $pinned = (Select-String -LiteralPath docs/upstream/PINNED_REV -Pattern '^commit=([0-9a-f]{40})').Matches[0].Groups[1].Value
+          git init -q C:\m
+          git -C C:\m config core.longpaths true
+          git -C C:\m remote add origin https://github.com/mullvad/mullvadvpn-app.git
+          git -C C:\m fetch -q --depth 1 origin $pinned
+          if ($LASTEXITCODE -ne 0) { throw 'fetch failed' }
+          git -C C:\m update-ref refs/heads/pinned $pinned
+          git -C C:\m symbolic-ref HEAD refs/heads/pinned
+          $tc = git -C C:\m show "${pinned}:rust-toolchain.toml"
+          $ch = ($tc | Select-String -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "upstream toolchain $ch"
+          rustup toolchain install $ch --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Build the patched daemon (BurrowVpnd, winfw, mullvad-setup)
+        if: steps.daemon-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          TEMP: C:\t
+          TMP: C:\t
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\t | Out-Null
+          ./scripts/build-mullvad-daemon.ps1 -Source C:\m
+          Get-ChildItem dist/windows | Format-Table Name, Length
+          Get-Content dist/windows/burrow-mullvad-daemon.attestation
+
+      - name: Save built daemon
+        if: steps.daemon-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: dist/windows
+          key: windows-daemon-v1-${{ hashFiles('docs/upstream/PINNED_REV', 'patches/mullvad/*.patch', 'scripts/build-mullvad-daemon.ps1', 'scripts/ci/repro-env.ps1') }}
+
+      - name: Drop the daemon's build tree (not worth caching)
+        shell: pwsh
+        run: Remove-Item -Recurse -Force target/mullvad-daemon-windows -ErrorAction SilentlyContinue
+
+      - name: Fetch tailscaled
+        shell: pwsh
+        run: ./scripts/ci/fetch-tailscaled.ps1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-e2e-release
+          cache-on-failure: true
+
+      - name: Build the MSI (CI test build, unreviewed daemon digest)
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-msi.ps1 -AllowUnreviewedForCiTest
+          Get-ChildItem target/release/*.msi | Format-Table Name, Length
+          Get-ChildItem dist/windows | ForEach-Object { "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant(), $_.Name } | Tee-Object -FilePath dist/windows/SHA256SUMS.txt
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: burrow-msi
+          path: |
+            target/release/*.msi
+            dist/windows/burrow-mullvad-daemon.attestation
+            dist/windows/SHA256SUMS.txt
+          if-no-files-found: error
+
+  e2e:
+    name: Install and verify (side by side)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      E2E_OUT: C:\e2e-out
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download MSI
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: burrow-msi
+          path: C:\e2e-msi
+
+      - name: Locate MSI
+        id: msi
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem C:\e2e-msi -Recurse -Filter *.msi)
+          if ($msi.Count -ne 1) { throw "expected one MSI, found $($msi.Count)" }
+          "path=$($msi[0].FullName)" >> $env:GITHUB_OUTPUT
+          Get-Content (Get-ChildItem C:\e2e-msi -Recurse -Filter *.attestation | Select-Object -First 1).FullName
+
+      - name: Install the MSI and check the installed service
+        id: install
+        shell: pwsh
+        run: ./tests/windows/ci/e2e.ps1 -Phase Install -MsiPath '${{ steps.msi.outputs.path }}' -OutDir $env:E2E_OUT
+
+      - name: Fail-closed and lockdown blocking
+        id: block
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: ./tests/windows/ci/e2e.ps1 -Phase Block -OutDir $env:E2E_OUT
+
+      - name: Side by side with stock Mullvad VPN and Tailscale
+        id: sbs
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: ./tests/windows/ci/e2e.ps1 -Phase SideBySide -OutDir $env:E2E_OUT
+
+      - name: Service console log (on failure)
+        if: failure()
+        shell: pwsh
+        run: ./tests/windows/ci/e2e.ps1 -Phase Diagnose -OutDir $env:E2E_OUT
+
+      - name: Uninstall the MSI; stock apps untouched
+        if: always() && steps.msi.outcome == 'success'
+        shell: pwsh
+        run: ./tests/windows/ci/e2e.ps1 -Phase Uninstall -MsiPath '${{ steps.msi.outputs.path }}' -OutDir $env:E2E_OUT
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          ./tests/windows/ci/e2e.ps1 -Phase Collect -OutDir $env:E2E_OUT
+          if (Test-Path "$env:E2E_OUT\results.txt") { Get-Content "$env:E2E_OUT\results.txt" }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-e2e-logs
+          path: C:\e2e-out
+          if-no-files-found: warn

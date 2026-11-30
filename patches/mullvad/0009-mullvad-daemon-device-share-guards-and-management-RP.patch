@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:40:23 +1100
+Subject: [PATCH 09/16] mullvad-daemon: device-share guards and management RPC
+ stubs
+
+---
+ mullvad-daemon/src/device/mod.rs              | 42 +++++++++++++-
+ mullvad-daemon/src/management_interface.rs    | 57 +++++++++++++++++++
+ .../proto/management_interface.proto          | 56 ++++++++++++++++++
+ mullvad-setup/src/main.rs                     |  4 ++
+ 4 files changed, 158 insertions(+), 1 deletion(-)
+
+diff --git a/mullvad-daemon/src/device/mod.rs b/mullvad-daemon/src/device/mod.rs
+index 31f1a1dd5c..88420659bc 100644
+--- a/mullvad-daemon/src/device/mod.rs
++++ b/mullvad-daemon/src/device/mod.rs
+@@ -40,6 +40,19 @@ pub(crate) use service::{AccountService, DeviceService};
+ /// File that used to store account and device data.
+ const DEVICE_CACHE_FILENAME: &str = "device.json";
+ 
++/// File that marks an active dual-boot device share (never contains an account number).
++pub const SHARE_CACHE_FILENAME: &str = "device-share.json";
++
++/// Returns `true` if a device-share record exists (or cannot be safely stat'd,
++/// failing closed so login/delete/rotation guards stay active).
++pub fn share_record_present(settings_dir: &Path) -> bool {
++    match std::fs::symlink_metadata(settings_dir.join(SHARE_CACHE_FILENAME)) {
++        Ok(_) => true,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
++        Err(_) => true,
++    }
++}
++
+ /// How long to keep the known status for [AccountManagerHandle::validate_device].
+ const VALIDITY_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+@@ -76,6 +89,10 @@ pub enum Error {
+     AccountChange,
+     #[error("The account manager is down")]
+     AccountManagerDown,
++    #[error("Cannot log in while a device share record exists; leave the share first")]
++    DeviceShareActive,
++    #[error("Automatic key rotation is disabled for a shared device")]
++    DeviceShareRotationDisabled,
+ }
+ 
+ macro_rules! impl_into_arc_err {
+@@ -408,6 +425,7 @@ impl AccountManagerHandle {
+ 
+ pub(crate) struct AccountManager {
+     cacher: DeviceCacher,
++    settings_dir: std::path::PathBuf,
+     account_service: AccountService,
+     device_service: DeviceService,
+     data: PrivateDeviceState,
+@@ -440,6 +458,7 @@ impl AccountManager {
+         let device_service = DeviceService::new(rest_handle, api_availability);
+         let manager = AccountManager {
+             cacher,
++            settings_dir: settings_dir.to_path_buf(),
+             account_service: account_service.clone(),
+             device_service: device_service.clone(),
+             data: data.clone(),
+@@ -484,6 +503,10 @@ impl AccountManager {
+                             break;
+                         }
+                         Some(AccountManagerCommand::Login(number, tx)) => {
++                            if share_record_present(&self.settings_dir) {
++                                let _ = tx.send(Err(Error::DeviceShareActive));
++                                continue;
++                            }
+                             let job = self.device_service
+                                 .generate_for_account(number);
+                             current_api_call.set_login(Box::pin(job), tx);
+@@ -506,6 +529,10 @@ impl AccountManager {
+                             }
+                         }
+                         Some(AccountManagerCommand::RotateKey(tx)) => {
++                            if share_record_present(&self.settings_dir) {
++                                let _ = tx.send(Err(Error::DeviceShareRotationDisabled));
++                                continue;
++                            }
+                             if current_api_call.is_logging_in() {
+                                 let _ = tx.send(Err(Error::AccountChange));
+                                 continue
+@@ -843,6 +870,14 @@ impl AccountManager {
+                             );
+                         }
+                     }
++                } else if share_record_present(&self.settings_dir) {
++                    log::warn!("Device pubkey mismatch while shared; refusing automatic key rotation");
++                    Self::drain_requests(&mut self.validation_requests, || {
++                        Err(Error::DeviceShareRotationDisabled)
++                    });
++                    Self::drain_requests(&mut self.rotation_requests, || {
++                        Err(Error::DeviceShareRotationDisabled)
++                    });
+                 } else {
+                     log::debug!("Rotating invalid WireGuard key for device");
+                 }
+@@ -860,6 +895,7 @@ impl AccountManager {
+         }
+ 
+         if (!self.rotation_requests.is_empty() || !self.validation_requests.is_empty())
++            && !share_record_present(&self.settings_dir)
+             && let Some(updated_config) = self.data.device()
+         {
+             let device_service = self.device_service.clone();
+@@ -956,6 +992,9 @@ impl AccountManager {
+     fn spawn_timed_key_rotation(
+         &self,
+     ) -> Option<impl Future<Output = Result<WireguardData, Error>> + Send + 'static + use<>> {
++        if share_record_present(&self.settings_dir) {
++            return None;
++        }
+         let config = self.data.device()?;
+         let key_rotation_timer = self.key_rotation_timer(config.device.wg_data.created);
+ 
+@@ -1013,7 +1052,7 @@ impl AccountManager {
+         });
+ 
+         match old_config {
+-            Some(old_config) => {
++            Some(old_config) if !share_record_present(&self.settings_dir) => {
+                 let logout_call = tokio::spawn(Box::pin(self.logout_api_call(old_config)));
+ 
+                 tokio::spawn(async move {
+@@ -1104,6 +1143,7 @@ impl AccountManager {
+         self.last_validation = None;
+ 
+         if let Some(old_config) = self.data.logout()
++            && !share_record_present(&self.settings_dir)
+             && device_state.device().map(|d| &d.device.id) != Some(&old_config.device.id)
+         {
+             tokio::spawn(self.logout_api_call(old_config));
+diff --git a/mullvad-daemon/src/management_interface.rs b/mullvad-daemon/src/management_interface.rs
+index 55ed78492c..fecb22ffe1 100644
+--- a/mullvad-daemon/src/management_interface.rs
++++ b/mullvad-daemon/src/management_interface.rs
+@@ -296,6 +296,63 @@ impl ManagementService for ManagementServiceImpl {
+         }))
+     }
+ 
++    async fn get_device_share_status(
++        &self,
++        _: Request<()>,
++    ) -> ServiceResult<types::DeviceShareStatus> {
++        let Ok(settings_dir) = mullvad_paths::settings_dir() else {
++            return Ok(Response::new(types::DeviceShareStatus {
++                state: types::device_share_status::State::Corrupt as i32,
++                ..Default::default()
++            }));
++        };
++        if !crate::device::share_record_present(&settings_dir) {
++            return Ok(Response::new(types::DeviceShareStatus {
++                state: types::device_share_status::State::NotShared as i32,
++                ..Default::default()
++            }));
++        }
++        Err(Status::unimplemented(
++            "device share status requires full daemon share support",
++        ))
++    }
++
++    async fn export_device_share(
++        &self,
++        _: Request<types::DeviceShareExportRequest>,
++    ) -> ServiceResult<types::DeviceShareExport> {
++        Err(Status::unimplemented(
++            "daemon does not support device sharing export",
++        ))
++    }
++
++    async fn import_device_share(
++        &self,
++        _: Request<types::DeviceShareImportRequest>,
++    ) -> ServiceResult<types::DeviceShareStatus> {
++        Err(Status::unimplemented(
++            "daemon does not support device sharing import",
++        ))
++    }
++
++    async fn takeover_device_share(
++        &self,
++        _: Request<types::DeviceShareConfirm>,
++    ) -> ServiceResult<types::DeviceShareStatus> {
++        Err(Status::unimplemented(
++            "daemon does not support device sharing takeover",
++        ))
++    }
++
++    async fn leave_device_share(
++        &self,
++        _: Request<types::DeviceShareLeaveRequest>,
++    ) -> ServiceResult<()> {
++        Err(Status::unimplemented(
++            "daemon does not support device sharing leave",
++        ))
++    }
++
+     async fn set_show_beta_releases(&self, request: Request<bool>) -> ServiceResult<()> {
+         let enabled = request.into_inner();
+         log::debug!("set_show_beta_releases({})", enabled);
+diff --git a/mullvad-management-interface/proto/management_interface.proto b/mullvad-management-interface/proto/management_interface.proto
+index be99e7f87f..d1d95bd387 100644
+--- a/mullvad-management-interface/proto/management_interface.proto
++++ b/mullvad-management-interface/proto/management_interface.proto
+@@ -45,6 +45,11 @@ service ManagementService {
+   // tunnel state applies a firewall policy, installed. On failure the daemon blocks.
+   rpc SetMeshIntegration(MeshIntegrationSettings) returns (google.protobuf.Empty) {}
+   rpc GetMeshIntegrationStatus(google.protobuf.Empty) returns (MeshIntegrationStatus) {}
++  rpc GetDeviceShareStatus(google.protobuf.Empty) returns (DeviceShareStatus) {}
++  rpc ExportDeviceShare(DeviceShareExportRequest) returns (DeviceShareExport) {}
++  rpc ImportDeviceShare(DeviceShareImportRequest) returns (DeviceShareStatus) {}
++  rpc TakeoverDeviceShare(DeviceShareConfirm) returns (DeviceShareStatus) {}
++  rpc LeaveDeviceShare(DeviceShareLeaveRequest) returns (google.protobuf.Empty) {}
+   rpc SetShowBetaReleases(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetLockdownMode(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+   rpc SetAutoConnect(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+@@ -1032,3 +1037,54 @@ message MeshIntegrationStatus {
+   // The policy is installed for the current tunnel state.
+   bool enforced = 2;
+ }
++
++// Burrow: dual-boot device share RPC messages. Field numbers are a contract with burrow-service.
++message DeviceShareVaultLocator {
++  string gpt_partuuid = 1;
++  string rel_path = 2;
++}
++
++message DeviceShareExportRequest {
++  string passphrase = 1;
++  DeviceShareVaultLocator vault = 2;
++  google.protobuf.Duration ttl = 3;
++}
++
++message DeviceShareExport {
++  bytes bundle = 1;
++}
++
++message DeviceShareImportRequest {
++  bytes bundle = 1;
++  string passphrase = 2;
++  optional string account_number = 3;
++  bool dry_run = 4;
++  bool confirm_remove_current_device = 5;
++}
++
++message DeviceShareConfirm {
++  string expected_device_id = 1;
++}
++
++message DeviceShareLeaveRequest {
++  bool remove_device_from_account = 1;
++  string expected_device_id = 2;
++}
++
++message DeviceShareStatus {
++  enum State {
++    NOT_SHARED = 0;
++    HEALTHY = 1;
++    NO_VAULT = 2;
++    VAULT_UNAVAILABLE = 3;
++    STALE = 4;
++    WRONG_MACHINE = 5;
++    REVOKED = 6;
++    CORRUPT = 7;
++  }
++  State state = 1;
++  string device_name = 2;
++  string device_id = 3;
++  uint64 key_generation = 4;
++  repeated string bound_factors = 5;
++}
+diff --git a/mullvad-setup/src/main.rs b/mullvad-setup/src/main.rs
+index 1c64cf0af6..18211e02ef 100644
+--- a/mullvad-setup/src/main.rs
++++ b/mullvad-setup/src/main.rs
+@@ -251,6 +251,10 @@ async fn reset_firewall() -> Result<(), Error> {
+ 
+ async fn remove_device() -> Result<(), Error> {
+     let (cache_path, settings_path) = get_paths()?;
++    if mullvad_daemon::device::share_record_present(&settings_path) {
++        log::info!("Device share record present; skipping server device removal on uninstall");
++        return Ok(());
++    }
+     let (cacher, state) = mullvad_daemon::device::DeviceCacher::new(&settings_path)
+         .await
+         .map_err(Error::ReadDeviceCacheError)?;

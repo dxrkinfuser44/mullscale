@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    # Service first, so nothing re-drives the daemon while it stops. The
+    # daemon may leave its blocking firewall in place until the next reboot.
+    for unit in burrow-service burrow-vpnd burrow-vpnd-early-boot; do
+      systemctl stop "$unit.service" || true
+      systemctl disable "$unit.service" || true
+    done
+  fi
+fi
+
+#DEBHELPER#
+exit 0

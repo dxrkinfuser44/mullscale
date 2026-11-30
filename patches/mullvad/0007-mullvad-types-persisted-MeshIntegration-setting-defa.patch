@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 10:28:23 +1100
+Subject: [PATCH 07/16] mullvad-types: persisted MeshIntegration setting
+ (default off)
+
+Add Settings::mesh_integration (mullvad_types::settings::mesh). It is
+Burrow-owned and added with a serde default instead of a
+SettingsVersion bump, so upstream migrations rebase without
+renumbering: settings files without the field load as disabled.
+
+MeshIntegration::to_policy() converts to a validated
+talpid_types::net::mesh::MeshPolicy; normalize() replaces a stored
+setting that no longer validates with the disabled default (no permits,
+the fail-closed direction) and reports the error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                         |   1 +
+ mullvad-types/Cargo.toml           |   3 +
+ mullvad-types/src/settings/mesh.rs | 151 +++++++++++++++++++++++++++++
+ mullvad-types/src/settings/mod.rs  |   5 +
+ 4 files changed, 160 insertions(+)
+ create mode 100644 mullvad-types/src/settings/mesh.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index dea263f7d5..d8fa5f1d5d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3591,6 +3591,7 @@ dependencies = [
+  "mullvad-version",
+  "regex",
+  "serde",
++ "serde_json",
+  "talpid-types",
+  "thiserror 2.0.19",
+  "uuid",
+diff --git a/mullvad-types/Cargo.toml b/mullvad-types/Cargo.toml
+index 8db1e5b1e7..d2e80d2b67 100644
+--- a/mullvad-types/Cargo.toml
++++ b/mullvad-types/Cargo.toml
+@@ -23,3 +23,6 @@ vec1 = { workspace = true }
+ 
+ [lints]
+ workspace = true
++
++[dev-dependencies]
++serde_json = { workspace = true }
+diff --git a/mullvad-types/src/settings/mesh.rs b/mullvad-types/src/settings/mesh.rs
+new file mode 100644
+index 0000000000..dc4297f95b
+--- /dev/null
++++ b/mullvad-types/src/settings/mesh.rs
+@@ -0,0 +1,151 @@
++//! Burrow patch: persisted mesh ("tailnet") integration setting.
++//!
++//! Default off. The field is Burrow-owned and added without bumping
++//! `SettingsVersion`, so that upstream settings migrations can be rebased without renumbering.
++//! A missing field deserializes to the disabled default; [`MeshIntegration::normalize`] turns a
++//! stored setting that no longer validates into the disabled default *with* a recorded error, so
++//! the daemon never silently broadens a policy.
++
++use ipnetwork::IpNetwork;
++use serde::{Deserialize, Serialize};
++use std::net::IpAddr;
++use talpid_types::net::mesh::{
++    MeshInterface, MeshPlatform, MeshPolicy, MeshPolicyError, MeshUnderlayRouting,
++};
++
++/// Stored mesh integration setting.
++#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(default)]
++pub struct MeshIntegration {
++    /// `false`: no mesh policy. Every other field is ignored.
++    pub enabled: bool,
++    /// Mesh interface name (Linux). Empty: unknown, tailnet stays blocked.
++    pub interface_name: String,
++    /// Mesh interface LUID (Windows). 0: unknown, tailnet stays blocked.
++    pub interface_luid: u64,
++    pub tailnet_networks: Vec<IpNetwork>,
++    pub tailnet_dns_servers: Vec<IpAddr>,
++    pub underlay_fwmark: u32,
++    pub underlay_fwmask: u32,
++    pub tailnet_route_table: u32,
++    /// Mode A: `true` (underlay confined to the tunnel). Mode B: `false`.
++    pub underlay_via_tunnel: bool,
++}
++
++impl Default for MeshIntegration {
++    fn default() -> Self {
++        let underlay = MeshUnderlayRouting::default();
++        MeshIntegration {
++            enabled: false,
++            interface_name: String::new(),
++            interface_luid: 0,
++            tailnet_networks: vec![],
++            tailnet_dns_servers: vec![],
++            underlay_fwmark: underlay.fwmark,
++            underlay_fwmask: underlay.fwmask,
++            tailnet_route_table: underlay.route_table,
++            underlay_via_tunnel: true,
++        }
++    }
++}
++
++impl MeshIntegration {
++    /// The validated policy for `platform`, or `None` when disabled.
++    pub fn to_policy_for(
++        &self,
++        platform: MeshPlatform,
++    ) -> Result<Option<MeshPolicy>, MeshPolicyError> {
++        if !self.enabled {
++            return Ok(None);
++        }
++        let interface = match platform {
++            MeshPlatform::Linux if !self.interface_name.is_empty() => Some(MeshInterface {
++                name: self.interface_name.clone(),
++                luid: 0,
++            }),
++            MeshPlatform::Windows if self.interface_luid != 0 => Some(MeshInterface {
++                name: self.interface_name.clone(),
++                luid: self.interface_luid,
++            }),
++            _ => None,
++        };
++        let policy = MeshPolicy {
++            interface,
++            tailnet_networks: self.tailnet_networks.clone(),
++            tailnet_dns_servers: self.tailnet_dns_servers.clone(),
++            underlay: MeshUnderlayRouting {
++                fwmark: self.underlay_fwmark,
++                fwmask: self.underlay_fwmask,
++                route_table: self.tailnet_route_table,
++            },
++        };
++        policy.validate_for(platform)?;
++        Ok(Some(policy))
++    }
++
++    /// The validated policy for the current platform.
++    pub fn to_policy(&self) -> Result<Option<MeshPolicy>, MeshPolicyError> {
++        let platform = MeshPlatform::current().ok_or(MeshPolicyError::UnsupportedPlatform)?;
++        self.to_policy_for(platform)
++    }
++
++    /// Settings migration/load step: an enabled setting that no longer validates is replaced by
++    /// the disabled default. Returns the validation error if that happened.
++    ///
++    /// The caller must keep the tunnel blocking until a valid policy is set again: disabling
++    /// here only means no tailnet permits are installed, which is the fail-closed direction.
++    pub fn normalize(&mut self) -> Option<MeshPolicyError> {
++        match self.to_policy() {
++            Ok(_) => None,
++            Err(error) => {
++                *self = MeshIntegration::default();
++                Some(error)
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++    use talpid_types::net::mesh::DEFAULT_TAILNET_NETWORKS;
++
++    fn linux_enabled() -> MeshIntegration {
++        MeshIntegration {
++            enabled: true,
++            interface_name: "tailscale0".into(),
++            tailnet_networks: DEFAULT_TAILNET_NETWORKS.to_vec(),
++            tailnet_dns_servers: vec!["100.100.100.100".parse().unwrap()],
++            ..MeshIntegration::default()
++        }
++    }
++
++    #[test]
++    fn default_is_off_and_missing_field_deserializes_off() {
++        assert_eq!(MeshIntegration::default().to_policy_for(MeshPlatform::Linux), Ok(None));
++        let parsed: MeshIntegration = serde_json::from_str("{}").unwrap();
++        assert_eq!(parsed, MeshIntegration::default());
++    }
++
++    #[test]
++    fn enabled_round_trips_and_validates() {
++        let s = linux_enabled();
++        let json = serde_json::to_string(&s).unwrap();
++        assert_eq!(serde_json::from_str::<MeshIntegration>(&json).unwrap(), s);
++        let policy = s.to_policy_for(MeshPlatform::Linux).unwrap().unwrap();
++        assert_eq!(policy.interface.unwrap().name, "tailscale0");
++        // Windows without a LUID: guard only, no permits.
++        let policy = s.to_policy_for(MeshPlatform::Windows).unwrap().unwrap();
++        assert!(policy.interface.is_none());
++    }
++
++    #[test]
++    fn invalid_is_rejected() {
++        let mut s = linux_enabled();
++        s.tailnet_networks = vec!["0.0.0.0/0".parse().unwrap()];
++        assert!(s.to_policy_for(MeshPlatform::Linux).is_err());
++        let mut s = linux_enabled();
++        s.tailnet_networks = vec![];
++        assert!(s.to_policy_for(MeshPlatform::Linux).is_err());
++    }
++}
+diff --git a/mullvad-types/src/settings/mod.rs b/mullvad-types/src/settings/mod.rs
+index 5d574d8ec0..3305342267 100644
+--- a/mullvad-types/src/settings/mod.rs
++++ b/mullvad-types/src/settings/mod.rs
+@@ -15,6 +15,8 @@ use std::collections::HashSet;
+ use talpid_types::net::GenericTunnelOptions;
+ 
+ mod dns;
++/// Burrow patch: mesh integration setting.
++pub mod mesh;
+ 
+ /// Top level settings that can be controlled by the user. (i.e. not metadata or purely internal items)
+ #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
+@@ -147,6 +149,8 @@ pub struct Settings {
+     /// This is an Option to make the Default implementation deterministic.
+     #[cfg(not(target_os = "android"))]
+     pub rollout_threshold_seed: Option<u32>,
++    /// Burrow patch: mesh (tailnet) integration. Default off; absent in older settings files.
++    pub mesh_integration: mesh::MeshIntegration,
+ }
+ 
+ #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+@@ -323,6 +327,7 @@ impl Default for Settings {
+             recents: Some(vec![]),
+             #[cfg(not(target_os = "android"))]
+             rollout_threshold_seed: None,
++            mesh_integration: mesh::MeshIntegration::default(),
+         }
+     }
+ }

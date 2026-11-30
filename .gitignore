@@ -21,3 +21,16 @@ target
 #.idea/
 #
 /target
+
+# Local-only external editorial reference material (images, exported vectors,
+# notes). Not ours to redistribute: keep a local copy here for
+# `burrow-assetgen compare`, but never commit it.
+/docs/design/ui/reference/
+
+# Local Claude Code settings (target-guard hook lives here)
+/.claude/settings.local.json
+
+# Build/staging output of the Windows packaging scripts
+/dist/
+__pycache__/
+/.claude/worktrees/

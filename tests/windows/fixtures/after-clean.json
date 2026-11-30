@@ -1,0 +1,36 @@
+{
+  "meta": { "vmName": "BurrowLab", "taken": "2026-11-30T10:05:00Z", "build": "10.0.26100" },
+  "services": {
+    "Tailscale": { "startName": "LocalSystem", "startMode": "Auto", "pathName": "\"C:\\Program Files\\Tailscale\\tailscaled.exe\"" },
+    "MullvadVPN": { "pathName": "\"C:\\Program Files\\Mullvad VPN\\resources\\mullvad-daemon.exe\" --run-as-service", "startMode": "Auto", "startName": "LocalSystem" },
+    "mullvad-split-tunnel": { "pathName": "\\SystemRoot\\system32\\drivers\\mullvad-split-tunnel.sys", "startMode": "Manual", "reg_ImagePath": "\\SystemRoot\\system32\\drivers\\mullvad-split-tunnel.sys" }
+  },
+  "nrpt": {
+    "ruleIds": [ "{b2}", "{a1}" ],
+    "rules": {
+      "{a1}": { "Name": [ ".ts.net" ], "GenericDNSServers": "100.100.100.100", "ConfigOptions": 8 },
+      "{b2}": { "Name": [ ".tail1234.ts.net" ], "GenericDNSServers": "100.100.100.100", "ConfigOptions": 8 }
+    }
+  },
+  "firewall": {
+    "Tailscale-In": { "direction": "Inbound", "action": "Allow", "remoteAddress": [ "fd7a:115c:a1e0::/48", "100.64.0.0/10" ] },
+    "Tailscale-Process": { "direction": "Inbound", "action": "Allow", "program": "C:\\Program Files\\Tailscale\\tailscaled.exe" }
+  },
+  "wfp": {
+    "stock": {
+      "{11111111-0000-0000-0000-000000000001}": {
+        "name": "Mullvad VPN",
+        "filterCount": 2,
+        "filters": {
+          "{f0000001}": { "name": "Block all", "action": "FWP_ACTION_BLOCK", "weight": "0" },
+          "{f0000002}": { "name": "Permit loopback", "action": "FWP_ACTION_PERMIT", "weight": "15" }
+        }
+      }
+    },
+    "other": {
+      "{22222222-0000-0000-0000-000000000002}": { "name": "Burrow VPN daemon", "filterCount": 37 }
+    }
+  },
+  "adapters": { "Ethernet": { "status": "Up" }, "Burrow": { "status": "Up" } },
+  "routes": [ "0.0.0.0/0 via 192.168.1.1 if Ethernet metric 0", "0.0.0.0/1 via 0.0.0.0 if Burrow metric 0" ]
+}

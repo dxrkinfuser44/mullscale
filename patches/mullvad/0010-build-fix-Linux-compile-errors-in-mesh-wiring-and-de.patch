@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sun, 29 Nov 2026 17:51:10 +1100
+Subject: [PATCH 10/16] build: fix Linux compile errors in mesh wiring and
+ device-share uninstall guard
+
+---
+ mullvad-setup/src/main.rs                   | 2 +-
+ talpid-core/src/tunnel_state_machine/mod.rs | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mullvad-setup/src/main.rs b/mullvad-setup/src/main.rs
+index 18211e02ef..b320e53a5e 100644
+--- a/mullvad-setup/src/main.rs
++++ b/mullvad-setup/src/main.rs
+@@ -252,7 +252,7 @@ async fn reset_firewall() -> Result<(), Error> {
+ async fn remove_device() -> Result<(), Error> {
+     let (cache_path, settings_path) = get_paths()?;
+     if mullvad_daemon::device::share_record_present(&settings_path) {
+-        log::info!("Device share record present; skipping server device removal on uninstall");
++        println!("Device share record present; skipping server device removal on uninstall");
+         return Ok(());
+     }
+     let (cacher, state) = mullvad_daemon::device::DeviceCacher::new(&settings_path)
+diff --git a/talpid-core/src/tunnel_state_machine/mod.rs b/talpid-core/src/tunnel_state_machine/mod.rs
+index 1888259cd2..48ad9b15ab 100644
+--- a/talpid-core/src/tunnel_state_machine/mod.rs
++++ b/talpid-core/src/tunnel_state_machine/mod.rs
+@@ -5,6 +5,7 @@ mod disconnecting_state;
+ mod error_state;
+ mod tunnel_monitor;
+ 
++use talpid_types::ErrorExt as _;
+ use self::{
+     connected_state::ConnectedState,
+     connecting_state::ConnectingState,

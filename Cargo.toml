@@ -1,6 +1,102 @@
-[package]
-name = "mullscale"
+# Burrow Cargo workspace.
+#
+# The legacy Tauri/React prototype (`src/`, `src-tauri/`) is retired prototype
+# code and is deliberately kept out of this workspace; see
+# docs/design/architecture.md.
+[workspace]
+resolver = "3"
+members = [
+    "crates/burrow-proto",
+    "crates/burrow-core",
+    "crates/burrow-service",
+    "crates/burrow-cli",
+    "crates/burrow-ui",
+    "crates/burrow-winsys",
+    "tools/burrow-assetgen",
+]
+# Vendored upstream sources (pinned submodules) keep their own workspaces.
+exclude = ["src-tauri", "third_party", "vendor"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-only"
+publish = false
+repository = "https://github.com/mullscale/mullscale"
 
-[dependencies]
+[workspace.dependencies]
+# Internal crates
+burrow-proto = { path = "crates/burrow-proto" }
+burrow-core = { path = "crates/burrow-core" }
+burrow-winsys = { path = "crates/burrow-winsys" }
+
+# gRPC / protobuf
+tonic = { version = "0.14.9", default-features = false, features = ["codegen", "transport", "router"] }
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+prost = "0.14.6"
+prost-types = "0.14.6"
+protox = "0.10.0"
+
+# Core utilities
+clap = { version = "4.5", features = ["derive", "env"] }
+ipnet = { version = "2.12.2", features = ["serde"] }
+rpassword = "7.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.21"
+sha2 = "0.11.1"
+regex = "1.13.2"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
+# Testing
+proptest = "1.12.0"
+
+# UI (GPUI pinned to exact Zed git revision + gpui-component)
+gpui = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }
+gpui-component = "0.5.1"
+# Default features (libappindicator) need a GTK main loop GPUI does not run;
+# burrow-ui enables the KSNI backend instead (see docs/design/ui/gpui-pin.md).
+tray-icon = { version = "0.26.1", default-features = false }
+toml = "1.2.1"
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+tower = "0.5.3"
+tracing = "0.1.41"
+
+# Offline asset generation (tools/burrow-assetgen); pure-Rust, MIT/Apache-2.0.
+anyhow = "1.0.104"
+wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
+pollster = "0.2.5"
+resvg = { version = "0.45.1", default-features = false }
+png = "0.18.1"
+
+# Unify crates.io `gpui` 0.2.2 (used by gpui-component) with the pinned Zed git revision.
+[patch.crates-io]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }
+gpui_macros = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }
+# libc 0.2.190+ dropped ENOATTR on Linux; see vendor/README.md.
+xattr = { path = "vendor/xattr" }
+
+# All member crates opt in with `[lints] workspace = true`. `unsafe_code` is
+# forbidden workspace-wide. A crate that genuinely needs FFI (e.g. a future
+# platform-enforcement crate calling WFP/netlink) must instead declare its own
+# `[lints.rust]` table with `unsafe_code = "deny"` plus scoped `#[allow]`s, and
+# document every unsafe block with a `// SAFETY:` comment.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
