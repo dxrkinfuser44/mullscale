@@ -15,7 +15,7 @@ members = [
     "tools/burrow-assetgen",
 ]
 # Vendored upstream sources (pinned submodules) keep their own workspaces.
-exclude = ["src-tauri", "third_party"]
+exclude = ["src-tauri", "third_party", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -76,6 +76,8 @@ png = "0.18.1"
 [patch.crates-io]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }
 gpui_macros = { git = "https://github.com/zed-industries/zed", rev = "69e2130295c2649963eb639fc70b4f2ee8ea1624" }
+# libc 0.2.190+ dropped ENOATTR on Linux; see vendor/README.md.
+xattr = { path = "vendor/xattr" }
 
 # All member crates opt in with `[lints] workspace = true`. `unsafe_code` is
 # forbidden workspace-wide. A crate that genuinely needs FFI (e.g. a future
