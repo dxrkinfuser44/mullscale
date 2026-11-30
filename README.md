@@ -38,3 +38,13 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 These checks do not prove leak-free routing. The release-blocking platform and
 security gates are tracked in [the threat model](docs/security/threat-model.md)
 and [the current security review](docs/security/review-2026-11-29.md).
+
+## Windows: side-by-side with installed Mullvad/Tailscale
+
+> **Warning:** not yet run on a real machine; test only in a VM.
+
+`burrow-service service-run --backend owned` runs Burrow's Windows service with its own tunnel backend, so it can sit alongside an installed Mullvad or Tailscale client instead of taking over their drivers or services.
+
+- Design: [docs/design/side-by-side.md](docs/design/side-by-side.md)
+- Current state and next steps: [docs/HANDOFF.md](docs/HANDOFF.md)
+- VM test harness: [docs/testing/windows-vm-harness.md](docs/testing/windows-vm-harness.md)
