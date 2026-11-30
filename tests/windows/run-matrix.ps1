@@ -79,9 +79,9 @@ $bodies = @{
     S1 = {
         param($A)
         Snap 'before'
-        Start-Service BurrowVpnd; Start-Service BurrowService -ErrorAction SilentlyContinue
+        Start-Service BurrowVpnd; Start-Service burrow-service -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 60
-        Stop-Service BurrowService -ErrorAction SilentlyContinue; Stop-Service BurrowVpnd
+        Stop-Service burrow-service -ErrorAction SilentlyContinue; Stop-Service BurrowVpnd
         Snap 'after'
         $r = Cmp 'before' 'after'
         $running = ((Get-Service MullvadVPN).Status -eq 'Running') -and ((Get-Service Tailscale).Status -eq 'Running')
@@ -107,7 +107,7 @@ $bodies = @{
         if (-not (Wait-Until { (BurrowCli status) -match 'Connected|Protected' } 90)) { return @{ ok = $false; detail = 'burrow never connected' } }
         & "$G\capture.ps1" -VMName $A.VMName -Action Start -Name S3 | Out-Null
         Login; MullvadCli connect | Out-Null
-        $blocked = Wait-Until { (BurrowCli status) -match 'Blocked' -and (BurrowCli status) -match 'ExternalVpnActive' } 10
+        $blocked = Wait-Until { (BurrowCli status) -match 'Blocked' -and (BurrowCli status) -match 'installed Mullvad VPN app is connected or blocking' } 10
         $tailnetdGone = Wait-Until { -not (Get-Process -Name 'burrow-tailnetd', 'tailscaled' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*Burrow*' }) } 10
         Start-Sleep -Seconds 20
         & "$G\capture.ps1" -VMName $A.VMName -Action Stop -Name S3 | Out-Null
@@ -120,9 +120,9 @@ $bodies = @{
         param($A)
         & 'C:\Program Files\Tailscale\tailscale.exe' set --accept-dns=true | Out-Null
         Snap 'before'
-        BurrowCli tailnet start | Out-Null
+        BurrowCli tailnet up | Out-Null
         $up = Wait-Until { (BurrowCli tailnet status) -match 'Running' } 60
-        BurrowCli tailnet stop | Out-Null
+        BurrowCli tailnet down | Out-Null
         Start-Sleep -Seconds 5
         Snap 'after'
         $r = Cmp 'before' 'after'
