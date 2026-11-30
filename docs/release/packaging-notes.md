@@ -72,5 +72,14 @@ Burrow's installer, uninstaller and dev scripts must never:
 Service matching in `uninstall.ps1` is by Burrow's own names **and** by the binary path being inside the Burrow install folder.
 
 Not verified on a machine: no MSBuild here, so the daemon build, `wix build` and the install/uninstall flows have only been checked by parsing and inspection. The `burrow-mullvad-daemon.exe` digest stays `UNPINNED_REPLACE_WITH_VERIFIED_SHA256`, so `verify-checksums.ps1` (and the MSI build) fail closed until a reviewed build is pinned.
+
+CI test builds only: `.github/workflows/windows-e2e.yml` builds the MSI with
+`build-msi.ps1 -AllowUnreviewedForCiTest`, which passes the same switch to
+`verify-checksums.ps1`. Entries that are still the `UNPINNED_...` placeholder
+are then accepted and their computed digest is printed (`UNREVIEWED: <file>
+(<sha256>)` plus a workflow warning) instead of failing; pinned entries are
+still checked exactly and missing files still fail. The MSI is named
+`burrow-<version>-<target>-UNREVIEWED-CI-TEST.msi`. Never use the switch for a
+release; release builds run without it and fail closed as described above.
 ### Systemd Hardening (`packaging/systemd/burrow-service.service`)
 `burrow-service` runs with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, and `CapabilityBoundingSet` restricted to `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE`, with writable paths limited to `/run/burrow`, `/var/lib/burrow`, and `/var/log/burrow`.

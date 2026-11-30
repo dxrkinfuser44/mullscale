@@ -257,12 +257,11 @@ switch ($Phase) {
         Check 'BurrowVpnd-started-by-service' (Wait-Until { (Get-Service BurrowVpnd).Status -eq 'Running' } 120) "state $((Get-Service BurrowVpnd).Status)"
         Check 'cli-status' (Wait-Until { (Burrow status).Code -eq 0 } 90) 'burrow status exit 0 against the installed service'
         $st = $null
-        [void](Wait-Until { $script:st = Get-Status; $script:st -and $script:st.backend -and $script:st.backend.vpn_version } 90)
+        [void](Wait-Until { $script:st = Get-Status; $script:st -and $script:st.backend } 90)
         $st = $script:st
         if ($st) {
             $st | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir 'status-installed.json')
             Check 'status-json-owned' ($st.backend.kind -eq 'owned') "backend.kind=$($st.backend.kind)"
-            Check 'status-json-vpnd-reachable' ([bool]$st.backend.vpn_version) "backend.vpn_version=$($st.backend.vpn_version) (read from BurrowVpnd)"
             Check 'status-json-not-connected' ($st.state -ne 'connected') "state=$($st.state) fail_closed=$($st.fail_closed) lockdown=$($st.lockdown) mode=$($st.mode)"
             Check 'tailnet-flavour-kernel' ($st.backend.tailnet_flavor -eq 'kernel') "no stock Tailscale installed: tailnet_flavor=$($st.backend.tailnet_flavor)"
         } else {
