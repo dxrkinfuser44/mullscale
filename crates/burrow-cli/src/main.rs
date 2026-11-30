@@ -2922,9 +2922,17 @@ mod tests {
         }
         async fn adopt_device(
             &self,
-            _: tonic::Request<v1::AdoptDeviceRequest>,
+            request: tonic::Request<v1::AdoptDeviceRequest>,
         ) -> Result<tonic::Response<v1::DeviceShareStatus>, Status> {
-            Err(Status::unimplemented("adopt_device"))
+            let req = request.into_inner();
+            self.record(format!(
+                "adopt:{}:{}:{}:{}",
+                req.account_number,
+                req.device_id,
+                req.from_installed_app,
+                req.confirm_remove_current_device
+            ));
+            Ok(tonic::Response::new(lease_status()))
         }
     }
 
@@ -3522,6 +3530,182 @@ mod tests {
             "1111222233334444"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    fn lease_status() -> v1::DeviceShareStatus {
+        v1::DeviceShareStatus {
+            state: v1::DeviceShareState::Healthy.into(),
+            device_name: "Happy Seagull".into(),
+            device_id: "dev-adopt-1".into(),
+            key_generation: 1,
+            bound_factors: vec!["SMBIOS UUID".into()],
+            guidance: String::new(),
+            lease: true,
+            recent_takeovers: 3,
+        }
+    }
+
+    fn adopt_args(cli: Cli) -> DeviceShareAdoptArgs {
+        match cli.command {
+            Command::Device {
+                command:
+                    DeviceCommand::Share {
+                        command: DeviceShareCommand::Adopt(args),
+                    },
+            } => args,
+            other => panic!("adopt expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn device_share_adopt_argument_parsing() {
+        let args = adopt_args(assert_ok(Cli::try_parse_from([
+            "burrow",
+            "device",
+            "share",
+            "adopt",
+            "--device-id",
+            "dev-adopt-1",
+            "--confirm-remove-current-device",
+        ])));
+        assert_eq!(args.device_id.as_deref(), Some("dev-adopt-1"));
+        assert!(!args.from_installed_app);
+        assert!(args.confirm_remove_current_device);
+
+        let args = adopt_args(assert_ok(Cli::try_parse_from([
+            "burrow",
+            "device",
+            "share",
+            "adopt",
+            "--from-installed-app",
+        ])));
+        assert!(args.from_installed_app);
+        assert!(args.device_id.is_none());
+        assert!(!args.confirm_remove_current_device);
+
+        // Rejected: neither source, both sources, and any way of passing the
+        // account number on the command line.
+        for argv in [
+            &["burrow", "device", "share", "adopt"][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--from-installed-app",
+                "--device-id",
+                "dev-adopt-1",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account",
+                "1111222233334444",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account-number",
+                "1111222233334444",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "--account-file",
+                "acct.txt",
+            ][..],
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--device-id",
+                "dev-adopt-1",
+                "1111222233334444",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn device_share_adopt_from_installed_app_sends_no_account() {
+        let (channel, records) = spawn_test_service(RecordingService::default()).await;
+        for argv in [
+            &[
+                "burrow",
+                "device",
+                "share",
+                "adopt",
+                "--from-installed-app",
+            ][..],
+            &[
+                "burrow",
+                "--json",
+                "device",
+                "share",
+                "adopt",
+                "--from-installed-app",
+                "--confirm-remove-current-device",
+            ][..],
+        ] {
+            let cli = assert_ok(Cli::try_parse_from(argv));
+            assert_ok(validate_command(&cli.command));
+            assert_ok(
+                execute(
+                    cli,
+                    BurrowClient::new(channel.clone()),
+                    Duration::from_secs(2),
+                )
+                .await,
+            );
+        }
+        let recorded = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "adopt:::true:false".to_owned(),
+                "adopt:::true:true".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_share_status_shows_lease_mode_and_recent_takeovers() {
+        let status = lease_status();
+        let human = device_share_status_human(&status);
+        assert!(human.contains("Happy Seagull"), "{human}");
+        assert!(
+            human.contains("mode: lease (3 takeover(s) while connected in the last 24 h)"),
+            "{human}"
+        );
+        let json = json_device_share_status(&status);
+        assert_eq!(json["mode"], "lease");
+        assert_eq!(json["recent_takeovers"], 3);
+        assert_eq!(json["state"], "healthy");
+
+        let plain = v1::DeviceShareStatus {
+            lease: false,
+            recent_takeovers: 0,
+            ..status
+        };
+        assert!(!device_share_status_human(&plain).contains("lease"));
+        assert_eq!(json_device_share_status(&plain)["mode"], "");
     }
 }
 
