@@ -122,3 +122,48 @@ jobs:
         run: >-
           cargo check --locked -p burrow-proto -p burrow-core -p burrow-service
           -p burrow-cli -p burrow-winsys
+
+  windows:
+    name: Windows (fmt, clippy, test, PowerShell parse)
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install the toolchain named by rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Parse PowerShell test scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          $files = Get-ChildItem -Path tests/windows -Recurse -Filter *.ps1 -File -ErrorAction SilentlyContinue
+          foreach ($f in $files) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) {
+              Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $failed = $true
+            }
+          }
+          Write-Host "Parsed $(@($files).Count) script(s)."
+          if ($failed) { exit 1 }
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
