@@ -73,6 +73,29 @@ pub fn pipe_sddl(public_read: bool) -> String {
     format!("{PIPE_OWNER_SDDL}{}", pipe_dacl_sddl(public_read))
 }
 
+/// Owner the API pipe can be given by a process running as `user_sid`:
+/// `LocalSystem` for the SCM service, `Administrators` otherwise. An
+/// elevated administrator (`burrow-service run`) may not assign SYSTEM as
+/// owner (ERROR_INVALID_OWNER, 1307), only its own Administrators group.
+/// Both pass the clients' [`trusted_owner`] check, so the trust boundary is
+/// unchanged: only SYSTEM or an administrator can create the pipe.
+pub fn pipe_owner_sddl_for(user_sid: &str) -> &'static str {
+    if user_sid == "S-1-5-18" {
+        PIPE_OWNER_SDDL
+    } else {
+        "O:BA"
+    }
+}
+
+/// [`pipe_sddl`] with the owner from [`pipe_owner_sddl_for`].
+pub fn pipe_sddl_for(user_sid: &str, public_read: bool) -> String {
+    format!(
+        "{}{}",
+        pipe_owner_sddl_for(user_sid),
+        pipe_dacl_sddl(public_read)
+    )
+}
+
 /// Whether a pipe owned by `sid` (string form) may be treated as the real
 /// service: `LocalSystem` or the builtin `Administrators` group.
 pub fn trusted_owner(sid: &str) -> bool {
@@ -133,6 +156,10 @@ mod tests {
         assert!(!public.contains("GW"), "GW includes create-instance");
         // FILE_CREATE_PIPE_INSTANCE == FILE_APPEND_DATA == 0x4.
         assert_eq!(PIPE_CLIENT_ACCESS & 0x4, 0);
+        assert!(pipe_sddl_for("S-1-5-18", false).starts_with("O:SYD:P"));
+        let admin = pipe_sddl_for("S-1-5-21-1-2-3-500", true);
+        assert!(admin.starts_with("O:BAD:P(D;;GA;;;NU)"));
+        assert!(admin.ends_with("(A;;0x0012019b;;;IU)"));
     }
 
     #[test]

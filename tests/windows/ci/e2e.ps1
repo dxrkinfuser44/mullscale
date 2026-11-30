@@ -295,7 +295,7 @@ switch ($Phase) {
         $wfp = Get-Wfp 'service-started'
         Check 'wfp-no-stock-provider' ($wfp.StockProviders.Count -eq 0 -and $wfp.StockFilters.Count -eq 0) 'Burrow created nothing under the stock Mullvad provider keys'
         Note "burrow providers registered: $(($wfp.BurrowProviders | ForEach-Object { "$($_.Key)=$($_.Name)" }) -join '; ')"
-        Check 'tailnetd-not-running-unprotected' ((Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled is not running while the tunnel is not verified (fail-closed)'
+        Check 'tailnetd-not-running-unprotected' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled is not running while the tunnel is not verified (fail-closed)'
         Check 'runner-online-after-start' (Test-Online) 'starting Burrow (disconnected, lockdown off) does not block traffic'
     }
 
@@ -315,7 +315,7 @@ switch ($Phase) {
             Check 'no-account-connect-burrow-filters' ($wfp.BurrowFilters.Count -gt 0) "$($wfp.BurrowFilters.Count) filters under Burrow's provider"
             Check 'no-account-connect-no-stock-filters' ($wfp.StockFilters.Count -eq 0) "$($wfp.StockFilters.Count) filters under stock Mullvad provider"
             Check 'no-account-connect-traffic-blocked' (Wait-Until { -not (Test-Tcp '1.1.1.1') } 30) 'TCP 1.1.1.1:443 blocked while fail-closed'
-            Check 'no-account-tailnetd-not-running' ((Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not started while blocked'
+            Check 'no-account-tailnetd-not-running' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not started while blocked'
             $r = Burrow disconnect
             Check 'disconnect-after-block' ($r.Code -eq 0) "exit $($r.Code): $(($r.Out -split "`n")[0])"
             Check 'disconnect-restores-traffic' (Wait-Until { Test-Online } 60) 'TCP 443 reachable after burrow disconnect (lockdown off)'
@@ -439,7 +439,7 @@ switch ($Phase) {
             Check 'arbiter-blocked-fail-closed' ($sj -and $sj.state -eq 'blocked') "state=$(if ($sj) { $sj.state }) fail_closed=$(if ($sj) { $sj.fail_closed })"
             $wfp = Get-Wfp 'stock-lockdown-burrow-blocked'
             Check 'stock-lockdown-stock-filters' ($wfp.StockFilters.Count -gt 0) "$($wfp.StockFilters.Count) filters under the stock provider (stock lockdown)"
-            Check 'arbiter-tailnetd-not-running' ((Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not running while ExternalVpnActive'
+            Check 'arbiter-tailnetd-not-running' (@(Get-BurrowTailscaled).Count -eq 0) 'Burrow tailscaled not running while ExternalVpnActive'
             Burrow disconnect | Out-Null
             $r = Invoke-Exe -Exe $MullvadCliExe -CliArgs @('lockdown-mode', 'set', 'off') -Log 'stock-cli.log'
             Check 'stock-lockdown-off' ($r.Code -eq 0) "mullvad lockdown-mode set off: exit $($r.Code)"

@@ -168,9 +168,15 @@ impl PipeListener {
 }
 
 /// Creates the first pipe instance. Fails if the name already exists, or if
-/// the caller may not make LocalSystem the owner.
+/// the caller is neither LocalSystem nor an elevated administrator (the
+/// owner is SYSTEM or Administrators, see `pipe_owner_sddl_for`).
 pub fn bind(name: &str, public_read: bool) -> io::Result<PipeListener> {
-    PipeListener::with_sddl(name, burrow_winsys::pipe_sddl(public_read), MAX_CONNECTIONS)
+    let me = burrow_winsys::current_user_sid()?;
+    PipeListener::with_sddl(
+        name,
+        burrow_winsys::pipe_sddl_for(&me, public_read),
+        MAX_CONNECTIONS,
+    )
 }
 
 /// Reads the first bytes, then identifies the connection. `None` drops it.
