@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 12:40:34 +0000
-Subject: [PATCH 15/15] talpid-routing: skip IPv6 mesh rules on kernels without
+Subject: [PATCH 15/16] talpid-routing: skip IPv6 mesh rules on kernels without
  IPv6
 
 SetMeshIntegration failed outright with EAFNOSUPPORT on a kernel booted

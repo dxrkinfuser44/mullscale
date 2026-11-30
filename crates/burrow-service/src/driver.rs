@@ -1951,13 +1951,14 @@ impl Driver {
             // Lockdown is held regardless of the user's setting.
             protection = v1::ProtectionStatus::Blocked;
         }
-        if self.lockdown_unconfirmed
+        if (self.lockdown_unconfirmed || self.tunnel.blocking_failed)
             && matches!(
                 protection,
                 v1::ProtectionStatus::Blocked | v1::ProtectionStatus::Transitioning
             )
         {
-            // Never claim a block that was not confirmed.
+            // Never claim a block that was not confirmed, nor one the VPN
+            // daemon reports it could not apply (its firewall failed).
             phase = v1::OrchestratorPhase::Unspecified;
             protection = v1::ProtectionStatus::Unspecified;
             block_reason = v1::BlockReason::Unspecified;

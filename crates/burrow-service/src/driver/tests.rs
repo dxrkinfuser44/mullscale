@@ -824,6 +824,27 @@ async fn failed_lockdown_is_not_reported_as_blocked_and_is_retried() {
     assert!(h.fakes.w().lockdown);
 }
 
+/// Seen on Windows: the daemon's firewall policy failed (error state with a
+/// blocking error) while the orchestrator was Blocked. The service must not
+/// publish that as Blocked/fail-closed.
+#[tokio::test(start_paused = true)]
+async fn daemon_blocking_failure_is_not_reported_as_blocked() {
+    let h = Harness::active(RoutingMode::A).await;
+    let mut t = TunnelInfo::unknown();
+    t.kind = TunnelKind::Error;
+    t.blocking_failed = true;
+    assert!(h.handle.send(Input::Daemon(DaemonInput::Tunnel(t))).await);
+    h.wait("blocked", blocked).await;
+    h.settle().await;
+    assert!(h.has_notice("daemon_blocking_failed"));
+    let state = h.handle.published().state.clone();
+    assert_eq!(
+        state.protection,
+        i32::from(v1::ProtectionStatus::Unspecified)
+    );
+    assert_ne!(state.phase, i32::from(v1::OrchestratorPhase::Blocked));
+}
+
 #[tokio::test(start_paused = true)]
 async fn tunnel_connect_waits_until_lockdown_is_confirmed() {
     let fakes = Fakes::default();

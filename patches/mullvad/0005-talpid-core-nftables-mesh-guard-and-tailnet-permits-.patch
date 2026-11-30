@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Burrow patch series <patches@burrow.invalid>
 Date: Fri, 20 Nov 2026 09:41:49 +1100
-Subject: [PATCH 05/15] talpid-core: nftables mesh guard and tailnet permits
+Subject: [PATCH 05/16] talpid-core: nftables mesh guard and tailnet permits
  (Linux)
 
 Add Firewall::set_mesh_policy(). While a mesh policy is set, every

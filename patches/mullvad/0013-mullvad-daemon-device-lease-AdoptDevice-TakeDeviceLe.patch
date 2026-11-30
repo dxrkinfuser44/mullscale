@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:25:49 +1100
-Subject: [PATCH 13/15] mullvad-daemon: device lease (AdoptDevice /
+Subject: [PATCH 13/16] mullvad-daemon: device lease (AdoptDevice /
  TakeDeviceLease)
 
 Implements the Burrow device lease (dual-boot-device.md section 9):

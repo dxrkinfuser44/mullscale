@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dxrkinfuser44 <127169913+dxrkinfuser44@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:51:51 +0000
+Subject: [PATCH 16/16] mullvad-daemon: permit the problem-report tool only if
+ it is installed
+
+Found on a Windows runner: BurrowVpnd never applied any firewall policy.
+On Windows the API allowed-clients list always named
+mullvad-problem-report.exe next to the daemon; Burrow does not ship it,
+WinFw's FwpmGetAppIdFromFileName0 failed with ERROR_FILE_NOT_FOUND and
+the whole policy, including the blocking one, was rejected: the daemon
+entered its error state with "FAILED TO BLOCK NETWORK CONNECTIONS" and
+traffic flowed. Permit the tool only when the file exists.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mullvad-daemon/src/api.rs | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/mullvad-daemon/src/api.rs b/mullvad-daemon/src/api.rs
+index c300218e28..744b791d22 100644
+--- a/mullvad-daemon/src/api.rs
++++ b/mullvad-daemon/src/api.rs
+@@ -124,14 +124,20 @@ pub fn allowed_clients(connection_mode: &ApiConnectionMode) -> AllowedClients {
+         ApiConnectionMode::Proxied(ProxyConfig::Socks5Local(_)) => AllowedClients::all(),
+         ApiConnectionMode::Direct | ApiConnectionMode::Proxied(_) => {
+             let daemon_exe = std::env::current_exe().expect("failed to obtain executable path");
+-            vec![
+-                daemon_exe
+-                    .parent()
+-                    .expect("missing executable parent directory")
+-                    .join("mullvad-problem-report.exe"),
+-                daemon_exe,
+-            ]
+-            .into()
++            let problem_report = daemon_exe
++                .parent()
++                .expect("missing executable parent directory")
++                .join("mullvad-problem-report.exe");
++            // Burrow: WinFw resolves every permitted client to an app id, and a
++            // missing file makes the whole policy fail, including the blocking
++            // one (fail-open). Burrow does not ship the problem-report tool, so
++            // permit it only when it is actually installed.
++            let mut clients = Vec::with_capacity(2);
++            if problem_report.is_file() {
++                clients.push(problem_report);
++            }
++            clients.push(daemon_exe);
++            clients.into()
+         }
+     }
+ }
