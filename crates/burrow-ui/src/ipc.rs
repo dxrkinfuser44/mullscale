@@ -88,6 +88,7 @@ pub enum IpcUpdate {
     PathInspection(v1::PathInspection),
     LeakReport(v1::LeakCheckReport),
     Diagnostics(v1::DiagnosticsBundle),
+    DeviceShare(v1::DeviceShareStatus),
     /// A command finished successfully (label for a toast).
     CommandOk(&'static str),
     /// A command failed; the service's message is shown verbatim (escaped by
@@ -326,6 +327,18 @@ async fn fetch_snapshot(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
     refresh_tailnet(client, tx).await;
     refresh_profiles(client, tx).await;
     refresh_rules(client, tx).await;
+    refresh_device_share(client, tx).await;
+}
+
+/// Best effort: older services answer `Unimplemented`; the card then stays
+/// in its "not reported" state.
+async fn refresh_device_share(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
+    if let Ok(resp) = client
+        .get_device_share_status(req(v1::GetDeviceShareStatusRequest {}))
+        .await
+    {
+        let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+    }
 }
 
 async fn refresh_tailnet(client: &mut BurrowClient<Channel>, tx: &UpdateTx) {
@@ -693,6 +706,47 @@ async fn execute_command(
                 .map_err(fail)?;
             let _ = tx.send(IpcUpdate::Diagnostics(resp.into_inner()));
             return Ok(None);
+        }
+        UiCommand::RefreshDeviceShare => {
+            let resp = client
+                .get_device_share_status(req(v1::GetDeviceShareStatusRequest {}))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+            return Ok(None);
+        }
+        UiCommand::AdoptInstalledDevice { .. } => {
+            let resp = client
+                .adopt_device(req(v1::AdoptDeviceRequest {
+                    account_number: String::new(),
+                    device_id: String::new(),
+                    confirm_remove_current_device: false,
+                    from_installed_app: true,
+                }))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+        }
+        UiCommand::TakeoverDeviceShare {
+            expected_device_id, ..
+        } => {
+            let resp = client
+                .takeover_device_share(req(v1::TakeoverDeviceShareRequest { expected_device_id }))
+                .await
+                .map_err(fail)?;
+            let _ = tx.send(IpcUpdate::DeviceShare(resp.into_inner()));
+        }
+        UiCommand::LeaveDeviceShare {
+            expected_device_id, ..
+        } => {
+            client
+                .leave_device_share(req(v1::LeaveDeviceShareRequest {
+                    remove_device_from_account: false,
+                    expected_device_id,
+                }))
+                .await
+                .map_err(fail)?;
+            refresh_device_share(client, tx).await;
         }
     }
     Ok(Some(label))

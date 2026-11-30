@@ -288,8 +288,80 @@ pub fn block_reason_label(raw: i32) -> &'static str {
         Ok(v1::BlockReason::MullvadDaemonUnavailable) => "VPN DAEMON UNAVAILABLE",
         Ok(v1::BlockReason::TailscaledCrashLoop) => "MESH DAEMON CRASH LOOP",
         Ok(v1::BlockReason::LockdownConflict) => "LOCKDOWN CONFLICT",
+        Ok(v1::BlockReason::ExitNodeUnavailable) => "EXIT NODE UNAVAILABLE",
         Ok(v1::BlockReason::ExternalVpnActive) => "INSTALLED VPN APP ACTIVE",
+        Ok(v1::BlockReason::DeviceShareBlocked) => "SHARED DEVICE NEEDS ATTENTION",
         _ => "REASON NOT REPORTED",
+    }
+}
+
+/// Notice code the service raises alongside `BLOCK_REASON_DEVICE_SHARE_BLOCKED`.
+pub const DEVICE_SHARE_BLOCKED_NOTICE: &str = "device_share_blocked";
+
+/// Fallback guidance when the device-share block carries no message.
+pub const DEVICE_SHARE_BLOCKED_FALLBACK: &str =
+    "The shared Mullvad device needs attention. Open Settings → Shared device.";
+
+/// User-facing guidance for block reasons that need the user to act, or
+/// `None` when the label alone says enough. Service-supplied text is escaped.
+pub fn block_reason_guidance(
+    state: &v1::State,
+    device_share: Option<&v1::DeviceShareStatus>,
+) -> Option<String> {
+    match v1::BlockReason::try_from(state.block_reason) {
+        Ok(v1::BlockReason::ExternalVpnActive) => {
+            Some(burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT.to_string())
+        }
+        Ok(v1::BlockReason::DeviceShareBlocked) => {
+            let notice = state
+                .notices
+                .iter()
+                .find(|n| n.code == DEVICE_SHARE_BLOCKED_NOTICE)
+                .map(|n| n.message.trim())
+                .filter(|m| !m.is_empty());
+            let status = device_share
+                .map(|d| d.guidance.trim())
+                .filter(|g| !g.is_empty());
+            Some(
+                notice
+                    .or(status)
+                    .map(escape_untrusted_text)
+                    .unwrap_or_else(|| DEVICE_SHARE_BLOCKED_FALLBACK.to_string()),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Display label for a device-share state.
+pub fn device_share_state_label(raw: i32) -> &'static str {
+    match v1::DeviceShareState::try_from(raw) {
+        Ok(v1::DeviceShareState::NotShared) => "NOT SHARED",
+        Ok(v1::DeviceShareState::Healthy) => "HEALTHY",
+        Ok(v1::DeviceShareState::NoVault) => "NO VAULT",
+        Ok(v1::DeviceShareState::VaultUnavailable) => "VAULT UNAVAILABLE",
+        Ok(v1::DeviceShareState::Stale) => "STALE",
+        Ok(v1::DeviceShareState::WrongMachine) => "WRONG MACHINE",
+        Ok(v1::DeviceShareState::Revoked) => "REVOKED",
+        Ok(v1::DeviceShareState::Corrupt) => "CORRUPT",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Tone for a device-share state.
+pub fn device_share_tone(raw: i32) -> StatusTone {
+    match v1::DeviceShareState::try_from(raw) {
+        Ok(v1::DeviceShareState::Healthy) => StatusTone::Protected,
+        Ok(v1::DeviceShareState::NoVault | v1::DeviceShareState::VaultUnavailable) => {
+            StatusTone::Weaker
+        }
+        Ok(
+            v1::DeviceShareState::Stale
+            | v1::DeviceShareState::WrongMachine
+            | v1::DeviceShareState::Revoked
+            | v1::DeviceShareState::Corrupt,
+        ) => StatusTone::Lockdown,
+        _ => StatusTone::Neutral,
     }
 }
 
@@ -383,6 +455,7 @@ pub struct SummaryInputs<'a> {
     pub health: ServiceHealth,
     pub peers: &'a [v1::TailnetPeer],
     pub profiles: &'a [v1::NetworkProfile],
+    pub device_share: Option<&'a v1::DeviceShareStatus>,
 }
 
 impl SecuritySummary {
@@ -614,15 +687,21 @@ impl SecuritySummary {
         }
         if fail_closed_blocked {
             let mut actions = Vec::new();
-            if state.block_reason == v1::BlockReason::LockdownConflict as i32 {
+            if state.block_reason == v1::BlockReason::LockdownConflict as i32
+                || state.block_reason == v1::BlockReason::DeviceShareBlocked as i32
+            {
                 actions.push(AlertAction::OpenSettingsGeneral);
             }
-            alerts.push(AlertLine {
-                tone: StatusTone::Lockdown,
-                text: format!(
+            let text = match block_reason_guidance(state, i.device_share) {
+                Some(g) => format!("■ {} — {g}", protection_badge.label),
+                None => format!(
                     "■ {} — traffic stays blocked until policy is verified.",
                     protection_badge.label
                 ),
+            };
+            alerts.push(AlertLine {
+                tone: StatusTone::Lockdown,
+                text,
                 actions,
             });
         }
@@ -1155,6 +1234,8 @@ pub struct AppViewModel {
     pub rule_findings: Vec<v1::RuleFinding>,
     pub path_inspection: Option<v1::PathInspection>,
     pub leak_report: Option<v1::LeakCheckReport>,
+    /// Last `GetDeviceShareStatus` answer (device id is never displayed).
+    pub device_share: Option<v1::DeviceShareStatus>,
     pub diagnostics: DiagnosticsExportState,
     pub active_screen: Screen,
     pub onboarding: OnboardingState,
@@ -1202,6 +1283,7 @@ impl Default for AppViewModel {
             rule_findings: Vec::new(),
             path_inspection: None,
             leak_report: None,
+            device_share: None,
             diagnostics: DiagnosticsExportState::default(),
             active_screen: Screen::Home,
             onboarding: OnboardingState::default(),
@@ -1297,6 +1379,7 @@ pub enum AppAction {
     OnboardingBack,
     OnboardingComplete,
     OpenConfirmDialog(ConfirmWeakerDialog),
+    SetDeviceShare(v1::DeviceShareStatus),
     ToggleConfirmAcknowledged,
     CancelConfirmDialog,
     OpenExitPicker(ExitPickerState),
@@ -1333,6 +1416,7 @@ impl AppViewModel {
             health: self.health_at(now),
             peers: &self.tailnet_peers,
             profiles: &self.profiles,
+            device_share: self.device_share.as_ref(),
         })
     }
 
@@ -1547,6 +1631,12 @@ impl AppViewModel {
             AppAction::SetLeakReport(r) => {
                 if self.leak_report.as_ref() != Some(&r) {
                     self.leak_report = Some(r);
+                    self.data_rev += 1;
+                }
+            }
+            AppAction::SetDeviceShare(d) => {
+                if self.device_share.as_ref() != Some(&d) {
+                    self.device_share = Some(d);
                     self.data_rev += 1;
                 }
             }
@@ -1947,6 +2037,72 @@ mod tests {
             mismatch,
             vec![AlertAction::ClearExitNode, AlertAction::SwitchToModeD]
         );
+    }
+
+    #[test]
+    fn external_vpn_block_shows_installed_app_guidance() {
+        let mut st = state(v1::RoutingMode::A, v1::ProtectionStatus::Blocked);
+        st.block_reason = v1::BlockReason::ExternalVpnActive as i32;
+        assert_eq!(
+            block_reason_guidance(&st, None).as_deref(),
+            Some(burrow_proto::EXTERNAL_VPN_ACTIVE_TEXT)
+        );
+        let (vm, now) = live_vm(st);
+        let s = vm.security_summary_at(now);
+        assert!(s.alerts[0].text.contains("INSTALLED VPN APP ACTIVE"));
+        assert!(s.alerts[0].text.contains("Disconnect it"));
+    }
+
+    #[test]
+    fn device_share_block_prefers_notice_then_status_then_fallback() {
+        let mut st = state(v1::RoutingMode::A, v1::ProtectionStatus::Blocked);
+        st.block_reason = v1::BlockReason::DeviceShareBlocked as i32;
+        assert_eq!(
+            block_reason_guidance(&st, None).as_deref(),
+            Some(DEVICE_SHARE_BLOCKED_FALLBACK)
+        );
+        let ds = v1::DeviceShareStatus {
+            guidance: "Status guidance".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            block_reason_guidance(&st, Some(&ds)).as_deref(),
+            Some("Status guidance")
+        );
+        st.notices.push(v1::Notice {
+            severity: v1::Severity::Error as i32,
+            code: DEVICE_SHARE_BLOCKED_NOTICE.into(),
+            message: "Notice guidance".into(),
+        });
+        assert_eq!(
+            block_reason_guidance(&st, Some(&ds)).as_deref(),
+            Some("Notice guidance")
+        );
+        let (vm, now) = live_vm(st);
+        let s = vm.security_summary_at(now);
+        assert_eq!(s.alerts[0].actions, vec![AlertAction::OpenSettingsGeneral]);
+        assert!(s.alerts[0].text.contains("Notice guidance"));
+    }
+
+    #[test]
+    fn other_block_reasons_have_no_extra_guidance() {
+        let mut st = state(v1::RoutingMode::A, v1::ProtectionStatus::Blocked);
+        st.block_reason = v1::BlockReason::HealthCheckFailed as i32;
+        assert!(block_reason_guidance(&st, None).is_none());
+        assert_eq!(
+            block_reason_label(v1::BlockReason::DeviceShareBlocked as i32),
+            "SHARED DEVICE NEEDS ATTENTION"
+        );
+    }
+
+    #[test]
+    fn device_share_state_labels_and_tones() {
+        let stale = v1::DeviceShareState::Stale as i32;
+        assert_eq!(device_share_state_label(stale), "STALE");
+        assert_eq!(device_share_tone(stale), StatusTone::Lockdown);
+        let ok = v1::DeviceShareState::Healthy as i32;
+        assert_eq!(device_share_tone(ok), StatusTone::Protected);
+        assert_eq!(device_share_state_label(99), "UNKNOWN");
     }
 
     #[test]

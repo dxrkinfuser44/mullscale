@@ -441,6 +441,7 @@ impl BurrowApp {
             }
             IpcUpdate::PathInspection(p) => vm.reduce(AppAction::SetPathInspection(p)),
             IpcUpdate::LeakReport(r) => vm.reduce(AppAction::SetLeakReport(r)),
+            IpcUpdate::DeviceShare(d) => vm.reduce(AppAction::SetDeviceShare(d)),
             IpcUpdate::Diagnostics(bundle) => self.save_diagnostics(bundle, cx),
             IpcUpdate::CommandOk(label) => {
                 if label == "Save profile" {
@@ -1019,5 +1020,6 @@ fn update_always_renders(update: &IpcUpdate) -> bool {
             | IpcUpdate::RuleFindings(_)
             | IpcUpdate::PathInspection(_)
             | IpcUpdate::LeakReport(_)
+            | IpcUpdate::DeviceShare(_)
     )
 }
