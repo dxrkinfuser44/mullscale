@@ -147,9 +147,12 @@ try {
         }
     }
     $binDir = Join-Path $tree "dist-assets\binaries\$Target"
-    $wgNt = Join-Path $binDir 'wireguard-nt\mullvad-wireguard.dll'
+    # The daemon loads <resource dir>\wireguard.dll (talpid-wireguard) and
+    # wintun.dll for its userspace tun; the stock installer ships both.
+    $wgNt = Join-Path $binDir 'wireguard-nt\wireguard.dll'
+    $wintun = Join-Path $binDir 'wintun\wintun.dll'
     $splitTunnel = Join-Path $binDir 'split-tunnel\mullvad-split-tunnel.sys'
-    foreach ($req in @($wgNt, $splitTunnel)) {
+    foreach ($req in @($wgNt, $wintun, $splitTunnel)) {
         if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
             Stop-Missing (Split-Path -Leaf $req) "Expected at $req (from the mullvadvpn-app-binaries submodule at the pinned commit). Check that dist-assets/binaries checked out fully."
         }
@@ -190,7 +193,8 @@ try {
         'burrow-mullvad-daemon.exe' = Join-Path $rel 'mullvad-daemon.exe'
         'burrow-mullvad-setup.exe'  = Join-Path $rel 'mullvad-setup.exe'
         'winfw.dll'                 = $winfwDll.FullName
-        'mullvad-wireguard.dll'     = $wgNt
+        'wireguard.dll'             = $wgNt
+        'wintun.dll'                = $wintun
         # Staged for completeness; the MSI does not ship it (Mode B is refused,
         # and patch 0012 never re-points another install's driver).
         'mullvad-split-tunnel.sys'  = $splitTunnel

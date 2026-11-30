@@ -153,7 +153,11 @@
            Burrow's adapter is named "Burrow" (0012). The split-tunnel driver is
            not shipped. -->
       <Component Id="BurrowVpndWireguardNt" Guid="3C4D5E6F-7A8B-492A-BC3D-4E5F6A7B8C9D">
-        <File Id="mullvad_wireguard.dll" Source="$(var.BundleDir)\mullvad-wireguard.dll" KeyPath="yes" />
+        <File Id="wireguard.dll" Source="$(var.BundleDir)\wireguard.dll" KeyPath="yes" />
+      </Component>
+      <!-- Loaded by the daemon's userspace tun (adapter "Burrow", 0012). -->
+      <Component Id="BurrowVpndWintun" Guid="5E6F7A8B-9C0D-4B1E-9F2A-3B4C5D6E7F80">
+        <File Id="wintun.dll" Source="$(var.BundleDir)\wintun.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

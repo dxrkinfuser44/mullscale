@@ -19,7 +19,7 @@
   scripts\build-mullvad-daemon.ps1 and scripts\ci\fetch-tailscaled.ps1).
 .PARAMETER BundleDir
   Folder holding tailscaled.exe, burrow-mullvad-daemon.exe, burrow-mullvad-setup.exe,
-  winfw.dll and mullvad-wireguard.dll (with -Owned).
+  winfw.dll, wireguard.dll and wintun.dll (with -Owned).
 .PARAMETER NoSystemChanges
   Only copy files: no PATH, Start menu or Apps list changes (no admin needed).
 .PARAMETER DryRun
@@ -61,7 +61,7 @@ $resourceSources = [ordered]@{}
 if ($Owned) {
     if ($NoSystemChanges) { throw '-Owned registers services and cannot be combined with -NoSystemChanges.' }
     $sources['tailscaled.exe'] = Join-Path $BundleDir 'tailscaled.exe'
-    foreach ($n in 'burrow-mullvad-daemon.exe', 'burrow-mullvad-setup.exe', 'winfw.dll', 'mullvad-wireguard.dll') {
+    foreach ($n in 'burrow-mullvad-daemon.exe', 'burrow-mullvad-setup.exe', 'winfw.dll', 'wireguard.dll', 'wintun.dll') {
         $resourceSources[$n] = Join-Path $BundleDir $n
     }
     foreach ($svcName in 'burrow-service', 'BurrowVpnd') {

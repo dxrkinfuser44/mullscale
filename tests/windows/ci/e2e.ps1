@@ -225,7 +225,7 @@ switch ($Phase) {
         if ($p.ExitCode -notin 0, 3010) { exit 1 }
 
         foreach ($f in 'burrow.exe', 'burrow-service.exe', 'burrow-ui.exe', 'tailscaled.exe', 'LICENSE.txt',
-            'resources\burrow-mullvad-daemon.exe', 'resources\burrow-mullvad-setup.exe', 'resources\winfw.dll', 'resources\mullvad-wireguard.dll') {
+            'resources\burrow-mullvad-daemon.exe', 'resources\burrow-mullvad-setup.exe', 'resources\winfw.dll', 'resources\wireguard.dll', 'resources\wintun.dll') {
             Check "file-$f" (Test-Path -LiteralPath (Join-Path $InstallDir $f) -PathType Leaf) (Join-Path $InstallDir $f)
         }
         Check 'no-split-tunnel-driver-shipped' (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'resources\mullvad-split-tunnel.sys'))) 'mullvad-split-tunnel.sys is not installed'
